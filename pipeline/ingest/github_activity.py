@@ -102,6 +102,7 @@ async def fetch_activity(owner: str, repo: str, days_closed: int = 30) -> Activi
             item_xml.append(f'        <description>{cdata_wrap(clean_body)}</description>')
 
             if item.comments > 0:
+                comments = await get_issue_comments(owner, repo, item.number)
                 item_xml.append(f'        <comments>')
                 for c in comments:
                     c_author_raw = c.user.login if c.user else "ghost"
