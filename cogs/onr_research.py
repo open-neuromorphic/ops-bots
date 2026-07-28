@@ -205,7 +205,10 @@ class ONRResearchCog(commands.GroupCog, group_name="onr", group_description="ONR
                 description=f"**Abstract:**\n{paper.summary[:2000]}\n\n*React with {config.ONR_THRESHOLD_UPVOTES} 🔥 to open a {config.ONR_DISCUSSION_HOURS}-hour community discussion thread!*",
                 color=discord.Color.teal()
             )
-            embed.add_field(name="Authors", value=", ".join(paper.authors[:5]), inline=False)
+            authors_val = ", ".join(paper.authors) if paper.authors else "Unknown"
+            if len(authors_val) > 1024:
+                authors_val = authors_val[:1020] + "..."
+            embed.add_field(name="Authors", value=authors_val, inline=False)
             embed.add_field(name="Published", value=format_date_with_days_ago(paper.published_date), inline=True)
             embed.add_field(name="License", value=get_license_display(paper.license, paper.is_open_license),
                             inline=True)
@@ -307,7 +310,10 @@ class ONRResearchCog(commands.GroupCog, group_name="onr", group_description="ONR
                 description=f"**Abstract:**\n{paper.summary[:1500]}...\n\n**Submitted by:** {interaction.user.mention}",
                 color=discord.Color.orange()
             )
-            embed.add_field(name="Authors", value=", ".join(paper.authors[:5]), inline=False)
+            authors_val = ", ".join(paper.authors) if paper.authors else "Unknown"
+            if len(authors_val) > 1024:
+                authors_val = authors_val[:1020] + "..."
+            embed.add_field(name="Authors", value=authors_val, inline=False)
             embed.add_field(name="License", value=get_license_display(paper.license, paper.is_open_license),
                             inline=True)
             embed.set_footer(text=f"ArXiv ID: {paper.arxiv_id}")

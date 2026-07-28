@@ -78,7 +78,11 @@ async def run_sync_pipeline(bot: discord.Client) -> tuple[int, int]:
         )
 
         for paper, msg in posted_papers:
-            authors_str = ", ".join(paper.authors)
+            if len(paper.authors) > 5:
+                authors_str = f"{', '.join(paper.authors[:5])} +{len(paper.authors) - 5} more"
+            else:
+                authors_str = ", ".join(paper.authors) if paper.authors else "Unknown"
+
             pdf_part = f" | 📄 [Read PDF](<{paper.pdf_url}>)" if paper.pdf_url else ""
 
             chunk = (
@@ -93,14 +97,35 @@ async def run_sync_pipeline(bot: discord.Client) -> tuple[int, int]:
 
             embed.description += chunk
 
+        target_digest_msg = None
+        target_digest_chan = discord.utils.get(guild.text_channels, name=config.ONR_RESEARCH_CHANNEL)
+        if target_digest_chan:
+            try:
+                target_digest_msg = await target_digest_chan.send(embed=embed)
+                logger.info(f"Successfully sent daily digest to #{config.ONR_RESEARCH_CHANNEL}")
+            except Exception as e:
+                logger.error(f"Failed to send digest to #{config.ONR_RESEARCH_CHANNEL}: {e}")
+
+        titles_formatted = [f"[*{paper.title}*](<{msg.jump_url}>)" for paper, msg in posted_papers]
+        titles_str = ", ".join(titles_formatted)
+        digest_link_str = f" [Jump to daily digest](<{target_digest_msg.jump_url}>)" if target_digest_msg else ""
+
+        compact_content = (
+            f"📡 **New Neuromorphic Research!** {titles_str}.\n\n"
+            f"React with 🔥 on any post in #{channel.name} — threads open automatically once a paper hits {config.ONR_THRESHOLD_UPVOTES} reactions.{digest_link_str}"
+        )
+
         for chan_name in config.ONR_DIGEST_CHANNELS:
+            if chan_name == config.ONR_RESEARCH_CHANNEL:
+                continue
+
             digest_chan = discord.utils.get(guild.text_channels, name=chan_name)
             if digest_chan:
                 try:
-                    await digest_chan.send(embed=embed)
-                    logger.info(f"Successfully sent daily digest to #{chan_name}")
+                    await digest_chan.send(content=compact_content)
+                    logger.info(f"Successfully sent compact digest to #{chan_name}")
                 except Exception as e:
-                    logger.error(f"Failed to send digest to #{chan_name}: {e}")
+                    logger.error(f"Failed to send compact digest to #{chan_name}: {e}")
             else:
                 logger.warning(
                     f"Digest channel '#{chan_name}' not found. Does the bot have 'View Channel' permission for it?")
@@ -120,7 +145,10 @@ async def post_paper_to_channel(channel: discord.TextChannel, paper: ArxivPaper)
         description=f"**Abstract:**\n{paper.summary[:2000]}\n\n*React with {config.ONR_THRESHOLD_UPVOTES} 🔥 to open a {config.ONR_DISCUSSION_HOURS}-hour community discussion thread!*",
         color=discord.Color.teal()
     )
-    embed.add_field(name="Authors", value=", ".join(paper.authors[:5]), inline=False)
+    authors_val = ", ".join(paper.authors) if paper.authors else "Unknown"
+    if len(authors_val) > 1024:
+        authors_val = authors_val[:1020] + "..."
+    embed.add_field(name="Authors", value=authors_val, inline=False)
     embed.add_field(name="Published", value=format_date_with_days_ago(paper.published_date), inline=True)
     embed.add_field(name="License", value=get_license_display(paper.license, paper.is_open_license), inline=True)
     if paper.pdf_url: embed.add_field(name="PDF", value=f"[View PDF]({paper.pdf_url})", inline=True)
@@ -167,6 +195,8 @@ async def open_active_thread(state: ONRState, msg: discord.Message, paper: Arxiv
         except Exception as e:
             logger.error(f"Failed to send thread announcement to reviewers channel: {e}")
 
+    compact_opened_msg = f"🔥 Discussion opened: [*{paper.title}*](<{thread.jump_url}>) — join in for the next {config.ONR_DISCUSSION_HOURS}h."
+
     for chan_name in config.ONR_DIGEST_CHANNELS:
         if chan_name in [config.ONR_RESEARCH_CHANNEL, config.ONR_REVIEWERS_CHANNEL]:
             continue
@@ -174,7 +204,7 @@ async def open_active_thread(state: ONRState, msg: discord.Message, paper: Arxiv
         cta_chan = discord.utils.get(msg.guild.text_channels, name=chan_name)
         if cta_chan:
             try:
-                await cta_chan.send(embed=announce_embed)
+                await cta_chan.send(content=compact_opened_msg)
             except Exception as e:
                 logger.error(f"Failed to send thread announcement to {chan_name}: {e}")
 
@@ -283,7 +313,6 @@ async def process_state_machine(channel: discord.TextChannel) -> int:
 
         processed_count += 1
 
-        # Yield to event loop to prevent heartbeat blocking on large cache sizes
         await asyncio.sleep(0)
 
     return processed_count
