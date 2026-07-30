@@ -107,13 +107,10 @@ async def run_sync_pipeline(bot: discord.Client) -> tuple[int, int]:
                 logger.error(f"Failed to send digest to #{config.ONR_RESEARCH_CHANNEL}: {e}")
 
         titles_formatted = [f"[*{paper.title}*](<{msg.jump_url}>)" for paper, msg in posted_papers]
-        titles_str = ", ".join(titles_formatted)
-        digest_link_str = f" [Jump to daily digest](<{target_digest_msg.jump_url}>)" if target_digest_msg else ""
+        titles_str = "\n🔹 ".join(titles_formatted)
+        digest_link_str = f"\n\n🔗 [Jump to daily digest](<{target_digest_msg.jump_url}>)" if target_digest_msg else ""
 
-        compact_content = (
-            f"📡 **New Neuromorphic Research!** {titles_str}.\n\n"
-            f"React with 🔥 on any post in #{channel.name} — threads open automatically once a paper hits {config.ONR_THRESHOLD_UPVOTES} reactions.{digest_link_str}"
-        )
+        compact_content = f"📡 **New Neuromorphic Research!**\n🔹 {titles_str}{digest_link_str}"
 
         for chan_name in config.ONR_DIGEST_CHANNELS:
             if chan_name == config.ONR_RESEARCH_CHANNEL:
@@ -204,7 +201,7 @@ async def open_active_thread(state: ONRState, msg: discord.Message, paper: Arxiv
         cta_chan = discord.utils.get(msg.guild.text_channels, name=chan_name)
         if cta_chan:
             try:
-                await cta_chan.send(content=compact_opened_msg)
+                await cta_chan.send(content=compact_content)
             except Exception as e:
                 logger.error(f"Failed to send thread announcement to {chan_name}: {e}")
 
@@ -306,7 +303,7 @@ async def process_state_machine(channel: discord.TextChannel) -> int:
                             )
                         state.status = "completed"
                 except discord.NotFound:
-                    logger.warning(f"Thread {state.thread_id} missing, marking expired.")
+                    logger.warning(f"Thread {state.thread_id} missing, skipping.")
                     state.status = "expired"
 
                 await onr_stats_store.put_async(state.arxiv_id, state)
