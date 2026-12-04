@@ -9,7 +9,7 @@ from pathlib import Path
 import config
 from models.meta import load_entity_glossary, EntityEntry, VerificationStatus
 from utils.checks import require_clearance
-from utils.discord_utils import report_error
+from utils.discord_utils import report_error, resolve_text_channel
 
 logger = logging.getLogger(__name__)
 
@@ -22,7 +22,6 @@ class IdentityValidationCog(commands.Cog):
     def _save_glossary(self, glossary: dict):
         glossary_path = Path(config.META_DIR) / "entity_glossary.json"
         glossary_path.parent.mkdir(parents=True, exist_ok=True)
-        # Convert entities to dicts
         out_data = {}
         for k, v in glossary.items():
             if k == "known_non_persons" or not isinstance(v, EntityEntry):
@@ -38,7 +37,6 @@ class IdentityValidationCog(commands.Cog):
                 if handle_lower in [h.lower() for h in data.discord_handles]:
                     return key, data
 
-        # Create temp entry if not found
         new_key = handle_lower.replace(" ", "_").replace(".", "_")
         new_entry = EntityEntry(discord_handles=[discord_handle])
         glossary[new_key] = new_entry
@@ -73,10 +71,9 @@ class IdentityValidationCog(commands.Cog):
 
             await interaction.response.send_message(msg, ephemeral=True)
 
-            # Alert mods
             guild = interaction.guild
             if guild:
-                rev_channel = discord.utils.get(guild.text_channels, name=config.ONR_REVIEWERS_CHANNEL)
+                rev_channel = resolve_text_channel(guild, config.ONR_REVIEWERS_CHANNEL)
                 if rev_channel:
                     await rev_channel.send(
                         f"🔔 **Verification Request:** {interaction.user.mention} wants to link their `{platform}` account.\nURL: <{url}>\nToken: `{token}`\n*Run `/onm-ident-verify user:{interaction.user.name}` once you've checked the bio.*")

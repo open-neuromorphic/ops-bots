@@ -1,6 +1,5 @@
 import discord
 import os
-import asyncio
 from pathlib import Path
 from datetime import datetime, timezone
 from calendar import monthrange
@@ -8,11 +7,13 @@ import logging
 import config
 from context_engine.formatter import scan_and_redact
 from services.entity_lookup import resolve_discord_author
+from utils.discord_utils import resolve_text_channel
 
 logger = logging.getLogger(__name__)
 
 # Hard ceiling to prevent Out of Memory (OOM) crashes on massively spammed channels
 MAX_HISTORY_MESSAGES = 25000
+
 
 async def fetch_monthly_channel_history(channel_key: str, month_str: str, force_refresh: bool = False,
                                         bot_client: discord.Client = None) -> Path:
@@ -37,19 +38,20 @@ async def fetch_monthly_channel_history(channel_key: str, month_str: str, force_
         logger.info(f"Monthly cache for {channel_key} ({month_str}) already exists. Skipping download.")
         return out_path
 
-    logger.info(f"Fetching live Discord history for #{target_channel_conf.channel_name} ({month_str})...")
+    target_label = target_channel_conf.channel_name or str(target_channel_conf.channel_id or channel_key)
+    logger.info(f"Fetching live Discord history for '{target_label}' ({month_str})...")
 
-    async def _do_fetch(client: discord.Client) -> list:
+    async def _do_fetch(client: discord.Client) -> tuple[list, str]:
         collected = []
         guild = client.get_guild(config.DISCORD_GUILD_ID)
         if not guild:
             raise ValueError(f"Bot is not in the guild {config.DISCORD_GUILD_ID}")
 
-        channel = discord.utils.get(guild.text_channels, name=target_channel_conf.channel_name)
+        channel = resolve_text_channel(guild, target_channel_conf.channel_id, target_channel_conf.channel_name)
         if not channel:
-            raise ValueError(f"Channel #{target_channel_conf.channel_name} not found.")
+            raise ValueError(f"Channel '{target_label}' not found.")
 
-        logger.info(f"Fetching main channel messages for #{target_channel_conf.channel_name}...")
+        logger.info(f"Fetching main channel messages for #{channel.name}...")
         async for message in channel.history(after=start_date, before=end_date, limit=MAX_HISTORY_MESSAGES,
                                              oldest_first=True):
             if message.author.bot or not message.clean_content.strip(): continue
@@ -58,7 +60,7 @@ async def fetch_monthly_channel_history(channel_key: str, month_str: str, force_
             author_resolved = resolve_discord_author(message.author.name)
             collected.append(f"[{ts}] {author_resolved}: {safe_content}")
 
-        logger.info(f"Fetching active threads for #{target_channel_conf.channel_name}...")
+        logger.info(f"Fetching active threads for #{channel.name}...")
         for thread in channel.threads:
             if len(collected) >= MAX_HISTORY_MESSAGES: break
             async for message in thread.history(after=start_date, before=end_date, limit=None, oldest_first=True):
@@ -69,7 +71,7 @@ async def fetch_monthly_channel_history(channel_key: str, month_str: str, force_
                 author_resolved = resolve_discord_author(message.author.name)
                 collected.append(f"[{ts}] {author_resolved} (in thread #{thread.name}): {safe_content}")
 
-        logger.info(f"Fetching archived threads for #{target_channel_conf.channel_name}...")
+        logger.info(f"Fetching archived threads for #{channel.name}...")
         async for thread in channel.archived_threads(limit=None, before=end_date):
             if len(collected) >= MAX_HISTORY_MESSAGES: break
             if thread.archive_timestamp and thread.archive_timestamp < start_date:
@@ -84,15 +86,16 @@ async def fetch_monthly_channel_history(channel_key: str, month_str: str, force_
 
         if len(collected) >= MAX_HISTORY_MESSAGES:
             logger.warning(
-                f"Reached MAX_HISTORY_MESSAGES ({MAX_HISTORY_MESSAGES}) for #{target_channel_conf.channel_name}. History truncated.")
+                f"Reached MAX_HISTORY_MESSAGES ({MAX_HISTORY_MESSAGES}) for #{channel.name}. History truncated.")
 
-        return collected
+        return collected, channel.name
 
     collected_messages = []
+    resolved_channel_name = target_label
 
     if bot_client:
         logger.info("Using active bot client for fetch.")
-        collected_messages = await _do_fetch(bot_client)
+        collected_messages, resolved_channel_name = await _do_fetch(bot_client)
     else:
         logger.info("Spawning temporary client for fetch.")
         token = os.getenv('DISCORD_BOT_TOKEN') or os.getenv('DISCORD_TOKEN_SCRIBE') or os.getenv(
@@ -107,8 +110,8 @@ async def fetch_monthly_channel_history(channel_key: str, month_str: str, force_
         @temp_client.event
         async def on_ready():
             try:
-                nonlocal collected_messages
-                collected_messages = await _do_fetch(temp_client)
+                nonlocal collected_messages, resolved_channel_name
+                collected_messages, resolved_channel_name = await _do_fetch(temp_client)
             except Exception as e:
                 logger.error(f"Error during temporary client fetch: {e}")
             finally:
@@ -123,7 +126,7 @@ async def fetch_monthly_channel_history(channel_key: str, month_str: str, force_
     collected_messages.sort(key=extract_time)
 
     with open(out_path, 'w', encoding='utf-8') as f:
-        f.write(f"--- DISCORD LOG: #{target_channel_conf.channel_name} ({month_str}) ---\n\n")
+        f.write(f"--- DISCORD LOG: #{resolved_channel_name} ({month_str}) ---\n\n")
         f.write("\n\n".join(collected_messages))
         if len(collected_messages) >= MAX_HISTORY_MESSAGES:
             f.write(

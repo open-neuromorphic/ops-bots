@@ -69,9 +69,9 @@ class Settings(BaseSettings):
 
 settings = Settings()
 
-ONR_RESEARCH_CHANNEL: str = get_conf("onr_research.target_channel", "research")
-ONR_REVIEWERS_CHANNEL: str = get_conf("onr_research.reviewers_channel", "research-review")
-ONR_DIGEST_CHANNELS: list[str] = get_conf("onr_research.digest_channels", [])
+ONR_RESEARCH_CHANNEL: int | str = get_conf("onr_research.target_channel", "research")
+ONR_REVIEWERS_CHANNEL: int | str = get_conf("onr_research.reviewers_channel", "research-review")
+ONR_DIGEST_CHANNELS: list[int | str] = get_conf("onr_research.digest_channels", [])
 ONR_THRESHOLD_UPVOTES: int = get_conf("onr_research.threshold_upvotes", 2)
 ONR_POLL_HOURS: int = get_conf("onr_research.poll_interval_hours", 2)
 ONR_DISCUSSION_HOURS: int = get_conf("onr_research.discussion_duration_hours", 24)
@@ -136,7 +136,8 @@ OPERATION_ROLES: dict[str, list[int]] = {
 
 class DiscordChannelSource(BaseModel):
     key: str
-    channel_name: str
+    channel_id: int | None = None
+    channel_name: str | None = None
     category_tag: str
 
 

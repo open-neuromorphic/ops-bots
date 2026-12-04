@@ -4,17 +4,52 @@ from discord import app_commands
 import logging
 
 import config
-from services.github import search_issues, create_github_issue
+from services.github import search_issues, create_github_issue, get_issue_comments
 from services.entity_lookup import get_github_handle_for_discord
 from utils.checks import require_clearance
-from utils.discord_utils import report_error
+from utils.discord_utils import report_error, send_report, text_to_file
 
 logger = logging.getLogger(__name__)
 
 REPO_CHOICES = [
-    app_commands.Choice(name="Communications", value="communications"),
-    app_commands.Choice(name="Website", value="open-neuromorphic.github.io")
+    app_commands.Choice(name="Website", value="open-neuromorphic.github.io"),
+    app_commands.Choice(name="Communications", value="communications")
 ]
+
+
+async def export_repo_issues(interaction: discord.Interaction, repo_name: str, post_in_channel: bool = False):
+    try:
+        issues = await search_issues(f"repo:open-neuromorphic/{repo_name} is:issue is:open")
+        if not issues:
+            await send_report(
+                interaction,
+                f"🎉 No open issues found in `{repo_name}`!",
+                post_in_channel=post_in_channel,
+                ephemeral_ack="✅ Checked repository issues."
+            )
+            return
+
+        md = [f"# Open Issues Export for `{repo_name}`\n"]
+        for issue in issues:
+            author = issue.user.login if issue.user else "Unknown"
+            md.append(f"## #{issue.number}: {issue.title}\nAuthor: @{author}\n### Description\n{issue.body or 'No description provided.'}\n")
+            if issue.comments > 0:
+                comments = await get_issue_comments("open-neuromorphic", repo_name, issue.number)
+                md.append(f"### Comments ({len(comments)})")
+                for c in comments:
+                    c_author = c.user.login if c.user else "Unknown"
+                    md.append(f"**@{c_author}:** {c.body}\n")
+            md.append("---\n")
+
+        report_file = text_to_file("\n".join(md), f"{repo_name}_issues.md")
+        await send_report(
+            interaction,
+            f"📂 Here is the open issues digest for **{repo_name}** ({len(issues)} open issue(s)):",
+            report_file,
+            post_in_channel=post_in_channel
+        )
+    except Exception as e:
+        await report_error(interaction, e, "Failed to export issues")
 
 
 class IssueModal(discord.ui.Modal, title='Create New GitHub Issue'):
@@ -108,12 +143,21 @@ class GithubProjectsCog(commands.GroupCog, group_name="onm-project", group_descr
     @require_clearance("volunteer_technical", guild_only=True)
     async def create_issue(self, interaction: discord.Interaction, repo: app_commands.Choice[str] = None):
         if repo:
-            # Bypass menu, go straight to form
             await interaction.response.send_modal(IssueModal(repo.value))
         else:
-            # Show interactive button menu
             view = CreateIssueView()
             await interaction.response.send_message("Select a repository to create a ticket for:", view=view, ephemeral=True)
+
+    @app_commands.command(name="export-issues", description="Export all open issues and comments for a repository into a Markdown digest.")
+    @app_commands.choices(repo=REPO_CHOICES)
+    @app_commands.describe(repo="Repository to export issues from", post_in_channel="Post results in this channel instead of DM (default: False)")
+    @require_clearance("volunteer_technical", guild_only=True)
+    async def export_issues(self, interaction: discord.Interaction, repo: app_commands.Choice[str], post_in_channel: bool = False):
+        try:
+            await interaction.response.send_message(f"⚙️ Exporting open issues and comments for `{repo.name}`...", ephemeral=True)
+            await export_repo_issues(interaction, repo.value, post_in_channel=post_in_channel)
+        except Exception as e:
+            await report_error(interaction, e, "Error exporting issues")
 
 
 async def setup(bot: commands.Bot):

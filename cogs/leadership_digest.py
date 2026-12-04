@@ -4,8 +4,9 @@ from discord import app_commands
 from datetime import datetime, timedelta, timezone
 import logging
 
+import config
 from utils.checks import require_clearance
-from utils.discord_utils import send_report, report_error, text_to_file
+from utils.discord_utils import send_report, report_error, text_to_file, resolve_text_channel
 from pipeline.reporting.digest_metrics import build_leadership_digest
 
 logger = logging.getLogger(__name__)
@@ -35,10 +36,15 @@ class LeadershipDigestCog(commands.Cog):
                 "📜 Generating digest for the #leadership channel... This may take a moment.", ephemeral=True)
             guild = interaction.guild
 
-            leadership_channel = discord.utils.get(guild.text_channels, name='leadership')
+            leadership_conf = next((c for c in config.DISCORD_CHANNELS if c.key == "leadership"), None)
+            leadership_channel = resolve_text_channel(
+                guild,
+                leadership_conf.channel_id if leadership_conf else None,
+                leadership_conf.channel_name if leadership_conf else "leadership"
+            )
             if not leadership_channel or not leadership_channel.permissions_for(guild.me).read_message_history:
                 return await interaction.edit_original_response(
-                    content="❌ Channel `#leadership` not found or lacks history permissions.")
+                    content="❌ Leadership channel not found or lacks history permissions.")
 
             start_date = None
             period_description = "all time"
@@ -66,7 +72,7 @@ class LeadershipDigestCog(commands.Cog):
             report_file = text_to_file(report_str, "leadership_digest.txt")
 
             await send_report(interaction,
-                              f"📜 Here is the message digest for the `#leadership` channel from {period_description}:",
+                              f"📜 Here is the message digest for the `#{leadership_channel.name}` channel from {period_description}:",
                               report_file, post_in_channel)
         except Exception as e:
             await report_error(interaction, e, "Error generating leadership digest")

@@ -4,11 +4,13 @@
     "channels": [
       {
         "key": "general",
+        "channel_id": 111111111111111111,
         "channel_name": "general",
         "category_tag": "general"
       },
       {
         "key": "leadership",
+        "channel_id": 222222222222222222,
         "channel_name": "leadership-private",
         "category_tag": "leadership"
       }
@@ -31,9 +33,9 @@
     ]
   },
   "onr_research": {
-    "target_channel": "research",
-    "reviewers_channel": "research-review",
-    "digest_channels": ["general", "research"],
+    "target_channel": 333333333333333333,
+    "reviewers_channel": 444444444444444444,
+    "digest_channels": [333333333333333333, 555555555555555555],
     "threshold_upvotes": 2,
     "poll_interval_hours": 4,
     "discussion_duration_hours": 24,

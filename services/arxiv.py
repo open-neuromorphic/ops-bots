@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import urllib.parse
+import re
 from typing import List, Optional
 from bs4 import BeautifulSoup
 import config
@@ -9,11 +10,56 @@ from services.http import get_session
 logger = logging.getLogger(__name__)
 
 
+def clean_latex(text: str) -> str:
+    """Cleans LaTeX math syntax and sub/superscripts commonly found in arXiv paper titles."""
+    if not text:
+        return ""
+
+    text = text.replace(r"\$", "__ESCAPED_DOLLAR__")
+
+    replacements = {
+        r"\times": "×",
+        r"\mu": "μ",
+        r"\alpha": "α",
+        r"\beta": "β",
+        r"\gamma": "γ",
+        r"\delta": "δ",
+        r"\epsilon": "ε",
+        r"\theta": "θ",
+        r"\sigma": "σ",
+        r"\omega": "ω",
+        r"\sim": "~",
+        r"\approx": "≈",
+        r"\le": "≤",
+        r"\leq": "≤",
+        r"\ge": "≥",
+        r"\geq": "≥",
+        r"\pm": "±",
+        r"\neq": "≠",
+        r"\to": "→",
+        r"\rightarrow": "→",
+    }
+    for k, v in replacements.items():
+        text = text.replace(k, v)
+
+    sub_map = str.maketrans("0123456789+-=()aeoxhklmnpst", "₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎ₐₑₒₓₕₖₗₘₙₚₛₜ")
+    sup_map = str.maketrans("0123456789+-=()ni", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁿⁱ")
+
+    text = re.sub(r'_\{([^}]+)\}', lambda m: m.group(1).translate(sub_map), text)
+    text = re.sub(r'\^\{([^}]+)\}', lambda m: m.group(1).translate(sup_map), text)
+    text = re.sub(r'_([0-9a-zA-Z])', lambda m: m.group(1).translate(sub_map), text)
+    text = re.sub(r'\^([0-9a-zA-Z])', lambda m: m.group(1).translate(sup_map), text)
+
+    text = text.replace("$", "")
+    text = text.replace("__ESCAPED_DOLLAR__", "$")
+
+    return re.sub(r'\s+', ' ', text).strip()
+
+
 async def fetch_arxiv_feed(query: str = None, id_list: str = None, max_results: int = 25) -> List[dict]:
     """Hits the arXiv API and parses the Atom XML to return raw paper metadata dictionaries."""
     session = await get_session()
 
-    # Hard cap to prevent long-running loops or rate-limit abuse
     safe_max_results = min(max_results, 100)
 
     if id_list:
@@ -24,7 +70,6 @@ async def fetch_arxiv_feed(query: str = None, id_list: str = None, max_results: 
 
     xml_data = None
 
-    # Retry loop specifically for 429 Too Many Requests (ArXiv API limits)
     for attempt in range(3):
         try:
             async with session.get(url) as resp:
@@ -53,7 +98,6 @@ async def fetch_arxiv_feed(query: str = None, id_list: str = None, max_results: 
         for entry in entries:
             arxiv_url = entry.find("id").text.strip() if entry.find("id") else ""
 
-            # STRIP VERSION SUFFIX (v1, v2) TO NORMALIZE IDs AND FIX SPLIT-BRAIN CACHES
             raw_id = arxiv_url.split("/abs/")[-1] if "/abs/" in arxiv_url else arxiv_url
             arxiv_id = raw_id.split("v")[0]
 
@@ -61,10 +105,11 @@ async def fetch_arxiv_feed(query: str = None, id_list: str = None, max_results: 
             pdf_url = pdf_link["href"] if pdf_link else None
 
             authors = [author.find("name").text.strip() for author in entry.find_all("author")]
+            raw_title = entry.find("title").text.strip().replace("\n", " ")
 
             results.append({
                 "arxiv_id": arxiv_id,
-                "title": entry.find("title").text.strip().replace("\n", " "),
+                "title": clean_latex(raw_title),
                 "summary": entry.find("summary").text.strip().replace("\n", " "),
                 "authors": authors,
                 "published_date": entry.find("published").text.strip(),
@@ -90,12 +135,10 @@ async def scrape_paper_license(arxiv_id: str) -> Optional[str]:
 
         soup = BeautifulSoup(html_data, "lxml")
 
-        # Look for standard a rel="license"
         license_tag = soup.find("a", rel="license")
         if license_tag and license_tag.get("href"):
             return license_tag["href"]
 
-        # Fallback to general license div OR abs-license div
         license_div = soup.find("div", class_="license") or soup.find("div", class_="abs-license")
         if license_div:
             a_tag = license_div.find("a")
@@ -125,7 +168,6 @@ def format_license_uri(uri: str) -> str:
 
     if "creativecommons.org/licenses/" in uri_lower:
         try:
-            # Extracts the 'by-nc-nd' part from http://creativecommons.org/licenses/by-nc-nd/4.0/
             code = uri_lower.split("licenses/")[1].split("/")[0]
             return f"CC {code.upper()}"
         except IndexError:

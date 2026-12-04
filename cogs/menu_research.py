@@ -7,7 +7,7 @@ from typing import List
 from pydantic import BaseModel
 
 from utils.checks import require_clearance
-from utils.discord_utils import report_error
+from utils.discord_utils import report_error, resolve_text_channel
 from utils.menu_framework import (
     MenuSession, session_store, ScreenSpec, ButtonSpec,
     render_screen, MenuButton, update_menu_message
@@ -170,10 +170,8 @@ async def render_paper_list(interaction: discord.Interaction, session: MenuSessi
             content += "*No papers found for this filter.*\n\u200b"
         else:
             guild_id = interaction.guild_id
-            research_chan = discord.utils.get(interaction.guild.text_channels,
-                                              name=config.ONR_RESEARCH_CHANNEL) if interaction.guild else None
-            qa_chan = discord.utils.get(interaction.guild.text_channels,
-                                        name=config.ONR_REVIEWERS_CHANNEL) if interaction.guild else None
+            research_chan = resolve_text_channel(interaction.guild, config.ONR_RESEARCH_CHANNEL)
+            qa_chan = resolve_text_channel(interaction.guild, config.ONR_REVIEWERS_CHANNEL)
             research_id = research_chan.id if research_chan else 0
             qa_id = qa_chan.id if qa_chan else 0
 

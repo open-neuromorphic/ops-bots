@@ -7,6 +7,36 @@ from datetime import datetime
 logger = logging.getLogger(__name__)
 
 
+def resolve_text_channel(
+    guild: discord.Guild | None,
+    identifier: int | str | None,
+    fallback_name: str | None = None
+) -> discord.TextChannel | None:
+    """Resolves a Discord TextChannel by immutable ID (preferred) or channel name."""
+    if not guild:
+        return None
+    if identifier is not None and identifier != "":
+        if isinstance(identifier, int) or (isinstance(identifier, str) and identifier.strip().isdigit()):
+            ch = guild.get_channel(int(identifier))
+            return ch if isinstance(ch, discord.TextChannel) else None
+        return discord.utils.get(guild.text_channels, name=str(identifier))
+    if fallback_name:
+        return discord.utils.get(guild.text_channels, name=fallback_name)
+    return None
+
+
+def channel_matches(
+    channel: discord.abc.GuildChannel | discord.Thread | None,
+    identifier: int | str | None
+) -> bool:
+    """Checks if a channel matches a configured ID or name."""
+    if not channel or identifier is None or identifier == "":
+        return False
+    if isinstance(identifier, int) or (isinstance(identifier, str) and identifier.strip().isdigit()):
+        return channel.id == int(identifier)
+    return getattr(channel, "name", None) == str(identifier)
+
+
 class ProgressIndicator:
     def __init__(self, interaction: discord.Interaction, steps: list[str], title: str = "Processing...",
                  use_followup: bool = False):

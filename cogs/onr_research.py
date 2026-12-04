@@ -9,7 +9,7 @@ from datetime import datetime, timezone, timedelta
 
 import config
 from utils.checks import require_clearance
-from utils.discord_utils import send_report, report_error, text_to_file
+from utils.discord_utils import send_report, report_error, text_to_file, resolve_text_channel, channel_matches
 
 from models.onr import ArxivPaper, ONRState
 from pipeline.onr.scraper import fetch_and_filter_new_papers
@@ -49,7 +49,7 @@ class ManualSubmissionView(discord.ui.View):
                                                            ephemeral=True)
 
         guild = interaction.guild
-        channel = discord.utils.get(guild.text_channels, name=config.ONR_RESEARCH_CHANNEL)
+        channel = resolve_text_channel(guild, config.ONR_RESEARCH_CHANNEL)
         if not channel:
             return await interaction.response.send_message("❌ Target channel not found.", ephemeral=True)
 
@@ -102,7 +102,7 @@ class ONRResearchCog(commands.GroupCog, group_name="onr", group_description="ONR
         guild = self.bot.get_guild(config.DISCORD_GUILD_ID)
         if not guild: return
         channel = guild.get_channel(payload.channel_id)
-        if not channel or channel.name != config.ONR_RESEARCH_CHANNEL: return
+        if not channel or not channel_matches(channel, config.ONR_RESEARCH_CHANNEL): return
 
         all_states = await onr_stats_store.list_all_async()
         for state in all_states:
@@ -259,9 +259,9 @@ class ONRResearchCog(commands.GroupCog, group_name="onr", group_description="ONR
             if state:
                 guild_id = config.DISCORD_GUILD_ID
                 if state.status in ["submitted", "rejected"]:
-                    chan = discord.utils.get(interaction.guild.text_channels, name=config.ONR_REVIEWERS_CHANNEL)
+                    chan = resolve_text_channel(interaction.guild, config.ONR_REVIEWERS_CHANNEL)
                 else:
-                    chan = discord.utils.get(interaction.guild.text_channels, name=config.ONR_RESEARCH_CHANNEL)
+                    chan = resolve_text_channel(interaction.guild, config.ONR_RESEARCH_CHANNEL)
 
                 channel_id = chan.id if chan else 0
                 msg_link = f"https://discord.com/channels/{guild_id}/{channel_id}/{state.message_id}"
@@ -301,7 +301,7 @@ class ONRResearchCog(commands.GroupCog, group_name="onr", group_description="ONR
             paper.submitted_by = interaction.user.name
 
             guild = interaction.guild
-            rev_channel = discord.utils.get(guild.text_channels, name=config.ONR_REVIEWERS_CHANNEL)
+            rev_channel = resolve_text_channel(guild, config.ONR_REVIEWERS_CHANNEL)
             if not rev_channel:
                 return await interaction.edit_original_response(content="❌ Reviewer channel not found.")
 
