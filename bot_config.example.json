@@ -35,6 +35,7 @@
   "onr_research": {
     "target_channel": 333333333333333333,
     "reviewers_channel": 444444444444444444,
+    "general_channel": 666666666666666666,
     "digest_channels": [333333333333333333, 555555555555555555],
     "threshold_upvotes": 2,
     "poll_interval_hours": 4,

@@ -110,7 +110,7 @@ class ONRResearchCog(commands.GroupCog, group_name="onr", group_description="ONR
             if state.message_id == payload.message_id and state.status == "proposed":
                 try:
                     msg = await channel.fetch_message(payload.message_id)
-                    fires = next((r.count - 1 for r in msg.reactions if str(r.emoji) == "🔥"), 0)
+                    fires = next((r.count - (1 if r.me else 0) for r in msg.reactions if str(r.emoji) == "🔥"), 0)
                     if fires >= config.ONR_THRESHOLD_UPVOTES:
                         paper = await onr_papers_store.get_async(state.arxiv_id)
                         if paper:

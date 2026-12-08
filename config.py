@@ -71,6 +71,7 @@ settings = Settings()
 
 ONR_RESEARCH_CHANNEL: int | str = get_conf("onr_research.target_channel", "research")
 ONR_REVIEWERS_CHANNEL: int | str = get_conf("onr_research.reviewers_channel", "research-review")
+ONR_GENERAL_CHANNEL: int | str | None = get_conf("onr_research.general_channel", "general")
 ONR_DIGEST_CHANNELS: list[int | str] = get_conf("onr_research.digest_channels", [])
 ONR_THRESHOLD_UPVOTES: int = get_conf("onr_research.threshold_upvotes", 2)
 ONR_POLL_HOURS: int = get_conf("onr_research.poll_interval_hours", 2)

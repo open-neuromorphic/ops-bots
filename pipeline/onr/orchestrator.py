@@ -15,6 +15,7 @@ logger = logging.getLogger(__name__)
 
 onr_stats_store = TypedStateStore(ONRState, "researchbot/onr_stats")
 onr_papers_store = TypedStateStore(ArxivPaper, "researchbot/onr_papers")
+_opening_papers: set[str] = set()
 
 OPEN_ACCESS_POLICY_MSG = (
     "❌ **Proprietary Paper Rejected**\n"
@@ -165,66 +166,71 @@ async def post_paper_to_channel(channel: discord.TextChannel, paper: ArxivPaper)
 
 
 async def open_active_thread(state: ONRState, msg: discord.Message, paper: ArxivPaper, fires: int):
-    clean_title_str = clean_latex(paper.title)
-    thread_name = f"Discussion: {clean_title_str[:50]}"
-    thread = await msg.create_thread(name=thread_name, auto_archive_duration=10080)
-    await thread.send(
-        f"💬 **Discussion opened!** You have exactly {config.ONR_DISCUSSION_HOURS} hours to review and discuss this paper. After {config.ONR_DISCUSSION_HOURS} hours, this thread will be locked, logged, and sent to the moderation team for review.")
-
-    state.status = "active"
-    state.thread_id = thread.id
-    state.thread_created_at = datetime.now(timezone.utc).isoformat()
-    state.thumbs_up = fires
-    await onr_stats_store.put_async(state.arxiv_id, state)
-
-    announce_embed = discord.Embed(
-        title="📡 New Research Discussion Opened!",
-        description=(
-            f"**Paper:** *{clean_title_str}*\n\n"
-            f"**Discussion Thread:** {thread.mention}\n\n"
-            f"Come join the conversation and share your thoughts!\n"
-            f"*(This discussion will be closed and logged after {config.ONR_DISCUSSION_HOURS} hours)*"
-        ),
-        color=discord.Color.teal()
-    )
-
-    rev_channel = resolve_text_channel(msg.guild, config.ONR_REVIEWERS_CHANNEL)
-    if rev_channel:
-        try:
-            await rev_channel.send(embed=announce_embed)
-        except Exception as e:
-            logger.error(f"Failed to send thread announcement to reviewers channel: {e}")
-
-    compact_opened_msg = f"🔥 Discussion opened: [*{clean_title_str}*](<{thread.jump_url}>) — join in for the next {config.ONR_DISCUSSION_HOURS}h."
-
-    for chan_ref in config.ONR_DIGEST_CHANNELS:
-        if channel_matches(msg.channel, chan_ref) or (rev_channel and channel_matches(rev_channel, chan_ref)):
-            continue
-
-        cta_chan = resolve_text_channel(msg.guild, chan_ref)
-        if cta_chan:
-            try:
-                await cta_chan.send(content=compact_opened_msg)
-            except Exception as e:
-                logger.error(f"Failed to send thread announcement to #{cta_chan.name}: {e}")
+    if state.arxiv_id in _opening_papers or state.status != "proposed":
+        return
+    _opening_papers.add(state.arxiv_id)
 
     try:
-        for reaction in msg.reactions:
-            if str(reaction.emoji) == "🔥":
-                async for user in reaction.users():
-                    if not user.bot:
-                        try:
-                            dm_msg = (
-                                f"🔥 **Discussion Opened!**\n"
-                                f"A paper you voted for, **{clean_title_str}**, has reached the engagement threshold!\n"
-                                f"The community discussion thread is now open for the next {config.ONR_DISCUSSION_HOURS} hours.\n\n"
-                                f"Your input is highly welcomed: {thread.jump_url}"
-                            )
-                            await user.send(dm_msg)
-                        except discord.Forbidden:
-                            logger.debug(f"Could not DM {user.name}, DMs disabled.")
-    except Exception as e:
-        logger.error(f"Error sending DMs to voters for {paper.arxiv_id}: {e}")
+        clean_title_str = clean_latex(paper.title)
+        thread_name = f"Discussion: {clean_title_str[:50]}"
+        thread = await msg.create_thread(name=thread_name, auto_archive_duration=10080)
+        await thread.send(
+            f"💬 **Discussion opened!** You have exactly {config.ONR_DISCUSSION_HOURS} hours to review and discuss this paper. After {config.ONR_DISCUSSION_HOURS} hours, this thread will be locked, logged, and sent to the moderation team for review.")
+
+        state.status = "active"
+        state.thread_id = thread.id
+        state.thread_created_at = datetime.now(timezone.utc).isoformat()
+        state.thumbs_up = fires
+        await onr_stats_store.put_async(state.arxiv_id, state)
+
+        announce_embed = discord.Embed(
+            title="📡 New Research Discussion Opened!",
+            description=(
+                f"**Paper:** *{clean_title_str}*\n\n"
+                f"**Discussion Thread:** {thread.mention}\n\n"
+                f"Come join the conversation and share your thoughts!\n"
+                f"*(This discussion will be closed and logged after {config.ONR_DISCUSSION_HOURS} hours)*"
+            ),
+            color=discord.Color.teal()
+        )
+
+        rev_channel = resolve_text_channel(msg.guild, config.ONR_REVIEWERS_CHANNEL)
+        if rev_channel:
+            try:
+                await rev_channel.send(embed=announce_embed)
+            except Exception as e:
+                logger.error(f"Failed to send thread announcement to reviewers channel: {e}")
+
+        compact_opened_msg = f"🔥 Research discussion opened: [*{clean_title_str}*](<{thread.jump_url}>) — join the thread for the next {config.ONR_DISCUSSION_HOURS}h!"
+        general_chan = resolve_text_channel(msg.guild, config.ONR_GENERAL_CHANNEL)
+        if general_chan and general_chan.id != msg.channel.id:
+            try:
+                await general_chan.send(content=compact_opened_msg)
+                logger.info(f"Sent one-line thread invitation to #{general_chan.name} for {paper.arxiv_id}")
+            except Exception as e:
+                logger.error(f"Failed to send thread invitation to #{general_chan.name}: {e}")
+        elif not general_chan:
+            logger.warning(f"General announcement channel '{config.ONR_GENERAL_CHANNEL}' not found.")
+
+        try:
+            for reaction in msg.reactions:
+                if str(reaction.emoji) == "🔥":
+                    async for user in reaction.users():
+                        if not user.bot:
+                            try:
+                                dm_msg = (
+                                    f"🔥 **Discussion Opened!**\n"
+                                    f"A paper you voted for, **{clean_title_str}**, has reached the engagement threshold!\n"
+                                    f"The community discussion thread is now open for the next {config.ONR_DISCUSSION_HOURS} hours.\n\n"
+                                    f"Your input is highly welcomed: {thread.jump_url}"
+                                )
+                                await user.send(dm_msg)
+                            except discord.Forbidden:
+                                logger.debug(f"Could not DM {user.name}, DMs disabled.")
+        except Exception as e:
+            logger.error(f"Error sending DMs to voters for {paper.arxiv_id}: {e}")
+    finally:
+        _opening_papers.discard(state.arxiv_id)
 
 
 async def process_state_machine(channel: discord.TextChannel) -> int:
@@ -241,7 +247,7 @@ async def process_state_machine(channel: discord.TextChannel) -> int:
         except discord.NotFound:
             continue
 
-        fires = next((r.count - 1 for r in msg.reactions if str(r.emoji) == "🔥"), 0)
+        fires = next((r.count - (1 if r.me else 0) for r in msg.reactions if str(r.emoji) == "🔥"), 0)
         state.thumbs_up = max(0, fires)
         paper = await onr_papers_store.get_async(state.arxiv_id)
         if not paper: continue
