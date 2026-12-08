@@ -52,3 +52,45 @@ class ONRHandoffBundle(BaseModel):
     paper_metadata: dict
     metrics: ONRMetrics
     discussion_log: List[ONRDiscussionMessage]
+
+class WeeklyWindow(BaseModel):
+    days: int
+    start_utc: str
+    end_utc: str
+
+class WeeklyTopPaperItem(BaseModel):
+    rank: int = 0
+    arxiv_id: str
+    title: str
+    authors: List[str]
+    authors_display: str
+    abstract: str
+    url: str
+    pdf_url: Optional[str] = None
+    published_date: str
+    license: str
+    license_display: str
+    onr_tier: Literal["Gold", "Silver", "Unknown"]
+    poster: str
+    proposed_at: str
+    status: str
+    message_id: int
+    message_url: Optional[str] = None
+    thread_id: Optional[int] = None
+    thread_url: Optional[str] = None
+    flame_count: int
+    thread_messages: int
+    participant_count: int
+    engagement_display: str
+
+class WeeklyTopPapersExport(BaseModel):
+    schema_version: str = "1.0-debug"
+    note: str
+    generated_at: str
+    window: WeeklyWindow
+    guild_id: int
+    channel_id: int
+    channel_name: str
+    total_candidates_in_window: int
+    limit: int
+    items: List[WeeklyTopPaperItem]

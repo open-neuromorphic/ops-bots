@@ -8,12 +8,13 @@ import asyncio
 from datetime import datetime, timezone, timedelta
 
 import config
-from utils.checks import require_clearance
+from utils.checks import require_clearance, _has_permission
 from utils.discord_utils import send_report, report_error, text_to_file, resolve_text_channel, channel_matches
 
 from models.onr import ArxivPaper, ONRState
 from pipeline.onr.scraper import fetch_and_filter_new_papers
 from pipeline.onr.handoff import generate_engagement_report
+from pipeline.onr.weekly_digest import build_weekly_top_papers_export
 from pipeline.onr.orchestrator import (
     onr_stats_store, onr_papers_store,
     post_paper_to_channel, open_active_thread, run_sync_pipeline,
@@ -236,6 +237,72 @@ class ONRResearchCog(commands.GroupCog, group_name="onr", group_description="ONR
             f"[Click here to view raw XML output]({url})"
         )
         await interaction.response.send_message(msg, ephemeral=True)
+
+    @app_commands.command(name="weekly-json",
+                          description="DM a debug JSON dump of the past week's top ONR papers for local dev/testing.")
+    @app_commands.describe(
+        days="Lookback window in days (1-30, default: 7)",
+        limit="Number of top-voted papers to include (1-25, default: 5)",
+        recipient="Optional member to DM instead of yourself (requires admin/technical clearance)"
+    )
+    @app_commands.guild_only()
+    async def weekly_json(
+        self,
+        interaction: discord.Interaction,
+        days: app_commands.Range[int, 1, 30] = 7,
+        limit: app_commands.Range[int, 1, 25] = 5,
+        recipient: discord.Member | None = None,
+    ):
+        try:
+            target_user = recipient or interaction.user
+            if target_user.bot:
+                return await interaction.response.send_message("❌ Cannot DM a bot user.", ephemeral=True)
+
+            if target_user.id != interaction.user.id:
+                is_authorized = _has_permission(interaction.user, "ec_admin") or _has_permission(
+                    interaction.user, "volunteer_technical"
+                )
+                if not is_authorized:
+                    return await interaction.response.send_message(
+                        "❌ Unauthorized: You can only request this debug export for yourself.", ephemeral=True
+                    )
+
+            await interaction.response.defer(ephemeral=True)
+            export_bundle = await build_weekly_top_papers_export(interaction.guild, days=days, limit=limit)
+
+            date_tag = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            filename = f"onr_weekly_top{limit}_{date_tag}.json"
+            json_file = text_to_file(export_bundle.model_dump_json(indent=2), filename)
+
+            dm_msg = (
+                f"🧪 **ONR Weekly Top {limit} Papers (Debug JSON Export)**\n"
+                f"Window: Last **{days}** day(s) in `#{export_bundle.channel_name}`\n"
+                f"Included: **{len(export_bundle.items)}** of **{export_bundle.total_candidates_in_window}** tracked paper(s)\n\n"
+                f"*Note: This debug export is intended for local development and image/video template testing. "
+                f"Unique 🔥 vote counts exclude the bot's placeholder reaction.*"
+            )
+            if not export_bundle.items:
+                dm_msg += "\n\n⚠️ *No papers matched this lookback window; try increasing `days` for test fixtures.*"
+
+            if target_user.id == interaction.user.id:
+                await send_report(
+                    interaction,
+                    dm_msg,
+                    file_to_send=json_file,
+                    ephemeral_ack=f"✅ Debug JSON (`{filename}`) sent to your DMs!",
+                )
+            else:
+                try:
+                    await target_user.send(content=dm_msg, file=json_file)
+                    await interaction.edit_original_response(
+                        content=f"✅ Debug JSON (`{filename}`) sent via DM to {target_user.mention} ({len(export_bundle.items)} items)."
+                    )
+                except discord.Forbidden:
+                    await interaction.edit_original_response(
+                        content=f"❌ Could not DM {target_user.mention} (their DMs are closed)."
+                    )
+        except Exception as e:
+            await report_error(interaction, e, "Failed to generate weekly debug JSON")
 
     @app_commands.command(name="submit", description="Manually submit an arXiv URL to the ONR Listener pipeline.")
     @app_commands.describe(arxiv_url="The full arXiv abstract URL")
