@@ -70,47 +70,10 @@ async def run_sync_pipeline(bot: discord.Client) -> tuple[int, int]:
         logger.error(f"Error fetching new arXiv papers: {e}")
 
     if posted_papers:
-        embed = discord.Embed(
-            title="📡 New neuromorphic research",
-            description=(
-                f"Click the **\"Jump to Abstract & Vote\"** links below to view details and react with 🔥 to open a {config.ONR_DISCUSSION_HOURS}-hour community discussion thread!\n\n"
-            ),
-            color=discord.Color.teal()
-        )
-
-        for paper, msg in posted_papers:
-            if len(paper.authors) > 5:
-                authors_str = f"{', '.join(paper.authors[:5])} +{len(paper.authors) - 5} more"
-            else:
-                authors_str = ", ".join(paper.authors) if paper.authors else "Unknown"
-
-            pdf_part = f" | 📄 [Read PDF](<{paper.pdf_url}>)" if paper.pdf_url else ""
-            clean_title_str = clean_latex(paper.title)
-
-            chunk = (
-                f"**{clean_title_str}**\n"
-                f"👥 *{authors_str}*\n"
-                f"🔗 [Jump to Abstract & Vote](<{msg.jump_url}>){pdf_part}\n\n"
-            )
-
-            if len(embed.description) + len(chunk) > 4000:
-                embed.description += "**...and more! (Scroll up to view all papers)**\n"
-                break
-
-            embed.description += chunk
-
-        target_digest_msg = None
-        try:
-            target_digest_msg = await channel.send(embed=embed)
-            logger.info(f"Successfully sent daily digest to #{channel.name}")
-        except Exception as e:
-            logger.error(f"Failed to send digest to #{channel.name}: {e}")
-
         titles_formatted = [f"[*{clean_latex(paper.title)}*](<{msg.jump_url}>)" for paper, msg in posted_papers]
         titles_str = " 🔹 ".join(titles_formatted)
-        digest_link_str = f" [Jump to Daily Digest](<{target_digest_msg.jump_url}>)" if target_digest_msg else ""
 
-        compact_content = f"📡 **New Neuromorphic Research!**{digest_link_str} 🔹 {titles_str}"
+        compact_content = f"📡 **New Neuromorphic Research!** 🔹 {titles_str}"
         if len(compact_content) > 1950:
             compact_content = compact_content[:1945] + "..."
 
