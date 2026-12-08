@@ -5,7 +5,8 @@ import logging
 import urllib.parse
 import re
 import asyncio
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone, timedelta, time as dt_time
+from zoneinfo import ZoneInfo
 
 import config
 from utils.checks import require_clearance, _has_permission
@@ -24,6 +25,15 @@ from pipeline.onr.orchestrator import (
 logger = logging.getLogger(__name__)
 
 ARXIV_ID_REGEX = re.compile(r"^[0-9]{4}\.[0-9]{4,5}(v[0-9]+)?$|^[a-z\-]+(\.[a-zA-Z]+)?/[0-9]{7}(v[0-9]+)?$")
+
+
+def _get_poll_time() -> dt_time:
+    hour_str, minute_str = config.ONR_POLL_TIME.split(":")
+    return dt_time(
+        hour=int(hour_str),
+        minute=int(minute_str),
+        tzinfo=ZoneInfo(config.ONR_POLL_TIMEZONE),
+    )
 
 
 class ManualSubmissionView(discord.ui.View):
@@ -88,11 +98,13 @@ class ONRResearchCog(commands.GroupCog, group_name="onr", group_description="ONR
     def cog_unload(self):
         self.poll_arxiv_task.cancel()
 
-    @tasks.loop(hours=config.ONR_POLL_HOURS)
+    @tasks.loop(time=_get_poll_time())
     async def poll_arxiv_task(self):
         await self.bot.wait_until_ready()
         logger.info(
-            f"Starting scheduled arXiv polling & state machine check (Interval: {config.ONR_POLL_HOURS} hours)...")
+            f"Starting scheduled daily arXiv polling & state machine check "
+            f"(Scheduled: {config.ONR_POLL_TIME} {config.ONR_POLL_TIMEZONE})..."
+        )
         await run_sync_pipeline(self.bot)
 
     @commands.Cog.listener()
