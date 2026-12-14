@@ -3,12 +3,15 @@ import logging
 from typing import List
 
 from models.onr import ArxivPaper
-from services.state_store import TypedStateStore
+from services.state_store import SQLiteStateStore
 from services.arxiv import fetch_arxiv_feed, scrape_paper_license, verify_open_license
 
 logger = logging.getLogger(__name__)
 
-onr_papers_store = TypedStateStore(ArxivPaper, "researchbot/onr_papers")
+onr_papers_store = SQLiteStateStore(
+    ArxivPaper, "researchbot/onr.db", "onr_papers", legacy_subdir="researchbot/onr_papers"
+)
+
 
 async def fetch_and_filter_new_papers(
         query: str = None,

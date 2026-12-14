@@ -1,3 +1,4 @@
+import asyncio
 import discord
 from discord.ext import commands
 from discord import app_commands
@@ -14,7 +15,7 @@ from utils.menu_framework import (
 )
 from utils.menu_caching import fetch_with_cache
 from services.cache import get as cache_get
-from models.onr import ArxivPaper, ONRState
+from models.onr import ArxivPaper
 from pipeline.onr.scraper import fetch_and_filter_new_papers
 from pipeline.onr.orchestrator import onr_stats_store, onr_papers_store
 import config
@@ -40,20 +41,22 @@ def _get_number_text(index: int) -> str:
     return f"[ {index + 1} ]"
 
 
-def _resolve_paper(mode: str, payload: str):
-    """Consolidated logic for resolving paper and state depending on module mode."""
+async def _resolve_paper(mode: str, payload: str):
+    """Async resolution for paper and state depending on module mode."""
     if mode == "discovery":
-        cached_path = cache_get("recent_papers.json", subdir="menu_data")
+        cached_path = await asyncio.to_thread(cache_get, "recent_papers.json", "menu_data")
         if cached_path:
             try:
-                data = CachedPaperList.model_validate_json(cached_path.read_text(encoding="utf-8"))
+                raw = await asyncio.to_thread(cached_path.read_text, encoding="utf-8")
+                data = CachedPaperList.model_validate_json(raw)
                 paper = next((p for p in data.papers if p.arxiv_id == payload), None)
                 return paper, None
             except Exception:
                 pass
         return None, None
-    else:
-        return onr_papers_store.get(payload), onr_stats_store.get(payload)
+    paper = await onr_papers_store.get_async(payload)
+    state = await onr_stats_store.get_async(payload)
+    return paper, state
 
 
 FILTER_LABELS = {
@@ -69,7 +72,7 @@ FILTER_LABELS = {
 
 async def handle_main_screen(interaction: discord.Interaction, session: MenuSession, payload: str | None = None):
     session.current_screen = "MAIN"
-    session_store.put(session.session_id, session)
+    await session_store.put_async(session.session_id, session)
 
     spec = ScreenSpec(
         content="🔍 **Open Research Explorer**\n\nSelect a module below to begin.\n\u200b",
@@ -141,7 +144,7 @@ async def render_paper_list(interaction: discord.Interaction, session: MenuSessi
             ))
 
     else:
-        all_states = onr_stats_store.list_all()
+        all_states = await onr_stats_store.list_all_async()
         valid_states = [s for s in all_states if s.arxiv_id != "latest_paper"]
 
         state_counts = {k: 0 for k in FILTER_LABELS.keys()}
@@ -176,22 +179,25 @@ async def render_paper_list(interaction: discord.Interaction, session: MenuSessi
             qa_id = qa_chan.id if qa_chan else 0
 
             for idx, state in enumerate(page_states):
-                paper = onr_papers_store.get(state.arxiv_id)
+                paper = await onr_papers_store.get_async(state.arxiv_id)
                 title = paper.title if paper else f"Unknown Paper ({state.arxiv_id})"
                 state_label = FILTER_LABELS.get(state.status.upper(), state.status.upper())
 
                 if state.thread_id:
-                    link = f"https://discord.com/channels/{guild_id}/{state.thread_id}"
-                    link_text = "🔗 Thread"
+                    link_str = f"[🔗 Thread](<https://discord.com/channels/{guild_id}/{state.thread_id}>)"
                 elif state.status in ["submitted", "rejected"]:
-                    link = f"https://discord.com/channels/{guild_id}/{qa_id}/{state.message_id}"
-                    link_text = "🔗 QA Post"
+                    if qa_id:
+                        link_str = f"[🔗 QA Post](<https://discord.com/channels/{guild_id}/{qa_id}/{state.message_id}>)"
+                    else:
+                        link_str = "QA Post"
                 else:
-                    link = f"https://discord.com/channels/{guild_id}/{research_id}/{state.message_id}"
-                    link_text = "🔗 Feed Post"
+                    if research_id:
+                        link_str = f"[🔗 Feed Post](<https://discord.com/channels/{guild_id}/{research_id}/{state.message_id}>)"
+                    else:
+                        link_str = "Feed Post"
 
                 content += f"**{_get_number_text(idx)}** **{title}**\n"
-                content += f"└ State: `{state_label}` | 💬 {state.thread_messages} | 👥 {len(state.participants)} | 🔥 {state.thumbs_up} | [{link_text}](<{link}>)\n\n"
+                content += f"└ State: `{state_label}` | 💬 {state.thread_messages} | 👥 {len(state.participants)} | 🔥 {state.thumbs_up} | {link_str}\n\n"
             content += "\u200b"
 
         buttons = [
@@ -222,7 +228,7 @@ async def render_paper_list(interaction: discord.Interaction, session: MenuSessi
             ))
 
     session.current_screen = "PAPER_LIST"
-    session_store.put(session.session_id, session)
+    await session_store.put_async(session.session_id, session)
     spec = ScreenSpec(content=content, buttons=buttons)
     await update_menu_message(interaction, spec, render_screen(session, spec))
 
@@ -252,7 +258,7 @@ async def handle_view_paper(interaction: discord.Interaction, session: MenuSessi
     if not payload: return
     mode = session.data_context.get("mode", "discovery")
 
-    paper, state = _resolve_paper(mode, payload)
+    paper, state = await _resolve_paper(mode, payload)
 
     if not paper:
         return await interaction.response.send_message("❌ Paper data not found. Cache may have expired.",
@@ -285,7 +291,7 @@ async def handle_view_paper(interaction: discord.Interaction, session: MenuSessi
         ))
 
     session.current_screen = "PAPER_DETAIL"
-    session_store.put(session.session_id, session)
+    await session_store.put_async(session.session_id, session)
     spec = ScreenSpec(content=content, buttons=buttons)
     await update_menu_message(interaction, spec, render_screen(session, spec))
 
@@ -334,7 +340,7 @@ class ResearchMenuCog(commands.Cog):
                 bot_id="onm-research",
                 owner_id=interaction.user.id
             )
-            session_store.put(session.session_id, session)
+            await session_store.put_async(session.session_id, session)
 
             if not interaction.response.is_done():
                 await interaction.response.defer(ephemeral=True)

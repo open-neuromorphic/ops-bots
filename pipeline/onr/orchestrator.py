@@ -5,16 +5,17 @@ from datetime import datetime, timezone, timedelta
 
 import config
 from models.onr import ArxivPaper, ONRState
-from services.state_store import TypedStateStore
+from services.state_store import SQLiteStateStore
 from services.arxiv import format_license_uri, clean_latex
-from pipeline.onr.scraper import fetch_and_filter_new_papers
+from pipeline.onr.scraper import fetch_and_filter_new_papers, onr_papers_store
 from pipeline.onr.handoff import compile_handoff_bundle, render_discussion_markdown
 from utils.discord_utils import text_to_file, resolve_text_channel
 
 logger = logging.getLogger(__name__)
 
-onr_stats_store = TypedStateStore(ONRState, "researchbot/onr_stats")
-onr_papers_store = TypedStateStore(ArxivPaper, "researchbot/onr_papers")
+onr_stats_store = SQLiteStateStore(
+    ONRState, "researchbot/onr.db", "onr_stats", legacy_subdir="researchbot/onr_stats"
+)
 _opening_papers: set[str] = set()
 
 OPEN_ACCESS_POLICY_MSG = (
@@ -283,12 +284,10 @@ async def open_active_thread(
 async def process_state_machine(channel: discord.TextChannel) -> int:
     processed_count = 0
     now = datetime.now(timezone.utc)
-    all_states = await onr_stats_store.list_all_async()
+    active_states = await onr_stats_store.list_by_status_async(["proposed", "active"])
 
-    for state in all_states:
+    for state in active_states:
         if state.arxiv_id == "latest_paper":
-            continue
-        if state.status in ["completed", "expired", "submitted", "rejected"]:
             continue
 
         try:

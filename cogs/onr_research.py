@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 import config
 from utils.checks import require_clearance, _has_permission
 from utils.discord_utils import send_report, report_error, text_to_file, resolve_text_channel, channel_matches
+from services.cache import get as cache_get, put as cache_put
 
 from models.onr import ArxivPaper, ONRState
 from pipeline.onr.scraper import fetch_and_filter_new_papers
@@ -123,33 +124,31 @@ class ONRResearchCog(commands.GroupCog, group_name="onr", group_description="ONR
         if not channel or not channel_matches(channel, config.ONR_RESEARCH_CHANNEL):
             return
 
-        all_states = await onr_stats_store.list_all_async()
-        for state in all_states:
-            if state.arxiv_id == "latest_paper":
-                continue
-            if state.message_id == payload.message_id:
-                try:
-                    msg = await channel.fetch_message(payload.message_id)
-                    fires = max(0, next((r.count - (1 if r.me else 0) for r in msg.reactions if str(r.emoji) == "🔥"), 0))
-                    if emoji_str == "🔥":
-                        if state.status in ("proposed", "active") and fires != state.thumbs_up:
-                            state.thumbs_up = fires
-                            await onr_stats_store.put_async(state.arxiv_id, state)
-                    elif emoji_str == "💬" and state.status == "proposed":
-                        opener = payload.member or guild.get_member(payload.user_id) or self.bot.get_user(payload.user_id)
-                        if opener is None:
-                            try:
-                                opener = await guild.fetch_member(payload.user_id)
-                            except (discord.NotFound, discord.HTTPException):
-                                opener = None
-                        if opener and opener.bot:
-                            return
-                        paper = await onr_papers_store.get_async(state.arxiv_id)
-                        if paper:
-                            await open_active_thread(state, msg, paper, fires, opener=opener)
-                except Exception as e:
-                    logger.debug(f"Error checking reaction against state {state.arxiv_id}: {e}")
-                break
+        state = await onr_stats_store.get_by_message_id_async(payload.message_id)
+        if not state or state.arxiv_id == "latest_paper":
+            return
+
+        try:
+            msg = await channel.fetch_message(payload.message_id)
+            fires = max(0, next((r.count - (1 if r.me else 0) for r in msg.reactions if str(r.emoji) == "🔥"), 0))
+            if emoji_str == "🔥":
+                if state.status in ("proposed", "active") and fires != state.thumbs_up:
+                    state.thumbs_up = fires
+                    await onr_stats_store.put_async(state.arxiv_id, state)
+            elif emoji_str == "💬" and state.status == "proposed":
+                opener = payload.member or guild.get_member(payload.user_id) or self.bot.get_user(payload.user_id)
+                if opener is None:
+                    try:
+                        opener = await guild.fetch_member(payload.user_id)
+                    except (discord.NotFound, discord.HTTPException):
+                        opener = None
+                if opener and opener.bot:
+                    return
+                paper = await onr_papers_store.get_async(state.arxiv_id)
+                if paper:
+                    await open_active_thread(state, msg, paper, fires, opener=opener)
+        except Exception as e:
+            logger.debug(f"Error checking reaction against state {state.arxiv_id}: {e}")
 
     @app_commands.command(name="recent", description="List the most recent open-source papers matching the ONR query.")
     @app_commands.describe(limit="Number of open papers to show (1-10)", ephemeral="Hide from others? (default: True)")
@@ -203,14 +202,20 @@ class ONRResearchCog(commands.GroupCog, group_name="onr", group_description="ONR
         try:
             from services.arxiv import fetch_arxiv_feed, scrape_paper_license, verify_open_license
             if not arxiv_id:
-                paper = await onr_papers_store.get_async("latest_paper")
+                paper = None
+                cached_latest = await asyncio.to_thread(cache_get, "latest_paper.json", "researchbot")
+                if cached_latest:
+                    try:
+                        paper = ArxivPaper.model_validate_json(cached_latest.read_text(encoding="utf-8"))
+                    except Exception:
+                        paper = None
                 if not paper:
                     papers = await fetch_and_filter_new_papers(query=config.ARXIV_CURRENT_QUERY, max_results=15,
                                                                skip_cached=False, save_to_cache=False)
                     if not papers: return await interaction.edit_original_response(
                         content="❌ No open papers found matching the query.")
                     paper = papers[0]
-                    await onr_papers_store.put_async("latest_paper", paper)
+                    await asyncio.to_thread(cache_put, "latest_paper.json", paper.model_dump_json(indent=2), "researchbot")
             else:
                 paper = await onr_papers_store.get_async(arxiv_id)
                 if not paper:
@@ -240,20 +245,19 @@ class ONRResearchCog(commands.GroupCog, group_name="onr", group_description="ONR
             await report_error(interaction, e, "Failed to fetch paper for testing")
 
     @app_commands.command(name="debug",
-                          description="View the API query URL being used to poll arXiv and current cache state.")
+                          description="View the API query URL being used to poll arXiv and current store counts.")
     async def debug(self, interaction: discord.Interaction):
         encoded_query = urllib.parse.quote(config.ARXIV_CURRENT_QUERY)
         url = f"{config.ARXIV_BASE_URL}?search_query={encoded_query}&{config.ARXIV_CURRENT_FLAGS}&max_results=50"
 
-        from services.cache import list_keys
-        papers_in_cache = len(await asyncio.to_thread(list_keys, "researchbot/onr_papers"))
-        stats_in_cache = len(await asyncio.to_thread(list_keys, "researchbot/onr_stats"))
+        papers_count = await onr_papers_store.count_async()
+        stats_count = await onr_stats_store.count_async()
 
         msg = (
             f"**ONR Listener Debug**\n**API Target URL:**\n`{url}`\n\n**Query Parameters:**\n"
             f"- `search_query`: `{config.ARXIV_CURRENT_QUERY}`\n- `flags`: `{config.ARXIV_CURRENT_FLAGS}`\n"
-            f"- `max_results`: 50 (Polling)\n\n**Cache State:**\n"
-            f"- Processed Papers (Open & Closed): `{papers_in_cache}`\n- Active State Trackers: `{stats_in_cache}`\n\n"
+            f"- `max_results`: 50 (Polling)\n\n**SQLite Store State:**\n"
+            f"- Processed Papers (Open & Closed): `{papers_count}`\n- Active/Historical State Trackers: `{stats_count}`\n\n"
             f"[Click here to view raw XML output]({url})"
         )
         await interaction.response.send_message(msg, ephemeral=True)
@@ -454,8 +458,8 @@ class ONRResearchCog(commands.GroupCog, group_name="onr", group_description="ONR
     @app_commands.command(name="state-list", description="List all active ONR paper states (Admin).")
     @require_clearance("ec_admin", guild_only=True)
     async def state_list(self, interaction: discord.Interaction):
-        all_states = await onr_stats_store.list_all_async()
-        active_states = [s for s in all_states if s.status in ["submitted", "proposed", "active"] and s.arxiv_id != "latest_paper"]
+        active_states = await onr_stats_store.list_by_status_async(["submitted", "proposed", "active"])
+        active_states = [s for s in active_states if s.arxiv_id != "latest_paper"]
 
         if not active_states:
             return await interaction.response.send_message("No active ONR states found.", ephemeral=True)

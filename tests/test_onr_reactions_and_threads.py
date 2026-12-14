@@ -94,7 +94,6 @@ def test_run_sync_pipeline_does_not_post_daily_digest():
 
     with patch.object(config, "DISCORD_GUILD_ID", 999), \
          patch.object(config, "ONR_RESEARCH_CHANNEL", 1523656172631101510), \
-         patch.object(config, "ONR_DIGEST_CHANNELS", [1424511666426745023]), \
          patch("pipeline.onr.orchestrator.resolve_text_channel", side_effect=fake_resolve), \
          patch("pipeline.onr.orchestrator.fetch_and_filter_new_papers", AsyncMock(return_value=[paper])), \
          patch("pipeline.onr.orchestrator.post_paper_to_channel", AsyncMock(return_value=MagicMock())), \
@@ -223,7 +222,7 @@ def test_on_raw_reaction_add_flame_does_not_open_and_speech_balloon_opens():
 
     with patch.object(config, "DISCORD_GUILD_ID", 999), \
          patch.object(config, "ONR_RESEARCH_CHANNEL", 1523656172631101510), \
-         patch("cogs.onr_research.onr_stats_store.list_all_async", AsyncMock(return_value=[state])), \
+         patch("cogs.onr_research.onr_stats_store.get_by_message_id_async", AsyncMock(return_value=state)), \
          patch("cogs.onr_research.onr_stats_store.put_async", mock_put), \
          patch("cogs.onr_research.onr_papers_store.get_async", AsyncMock(return_value=paper)), \
          patch("cogs.onr_research.open_active_thread", mock_open):
@@ -272,7 +271,7 @@ def test_process_state_machine_speech_balloon_trigger_and_preserves_flames_on_ex
     mock_put = AsyncMock()
 
     with patch.object(config, "ONR_PROPOSAL_DAYS", 7), \
-         patch("pipeline.onr.orchestrator.onr_stats_store.list_all_async", AsyncMock(return_value=[state_a, state_b, state_c])), \
+         patch("pipeline.onr.orchestrator.onr_stats_store.list_by_status_async", AsyncMock(return_value=[state_a, state_b, state_c])), \
          patch("pipeline.onr.orchestrator.onr_stats_store.put_async", mock_put), \
          patch("pipeline.onr.orchestrator.onr_papers_store.get_async", AsyncMock(side_effect=lambda k: papers[k])), \
          patch("pipeline.onr.orchestrator.open_active_thread", mock_open):
