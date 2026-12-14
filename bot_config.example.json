@@ -1,18 +1,21 @@
 {
   "discord": {
     "guild_id": 123456789012345678,
+    "onr_dev_role_ids": [999999999999999999],
     "channels": [
       {
         "key": "general",
         "channel_id": 111111111111111111,
         "channel_name": "general",
-        "category_tag": "general"
+        "category_tag": "general",
+        "audience_tier": "volunteer"
       },
       {
         "key": "leadership",
         "channel_id": 222222222222222222,
         "channel_name": "leadership-private",
-        "category_tag": "leadership"
+        "category_tag": "leadership",
+        "audience_tier": "ec"
       }
     ]
   },
@@ -28,7 +31,32 @@
         "key": "docs",
         "owner": "your-org",
         "repo": "documentation",
-        "modes": ["docs", "activity"]
+        "modes": ["docs", "activity"],
+        "audience_tier": "public"
+      }
+    ]
+  },
+  "fireflies": {
+    "quota_minutes": 400,
+    "alert_threshold_minutes": 320,
+    "classification_rules": [
+      {
+        "pattern": "(?i)\\b(ec\\s*meeting|executive\\s*committee)\\b|^ec$",
+        "source_type": "ec_transcript",
+        "category_tag": "ec-meeting",
+        "audience_tier": "ec"
+      },
+      {
+        "pattern": "(?i)(chris\\s*marcum|nssp|strathclyde|neurosync|research\\s*program\\s*collab|open\\s*science\\s*research\\s*infra|research\\s*infrastructure|\\branc\\b|onr\\s*weekly|clist\\s*&?\\s*pap|sercan)",
+        "source_type": "meeting_transcript",
+        "category_tag": "onr-meeting",
+        "audience_tier": "onr_dev"
+      },
+      {
+        "pattern": "(?i)(zero-to-silicon|volunteer\\s*meeting)",
+        "source_type": "meeting_transcript",
+        "category_tag": "volunteer-meeting",
+        "audience_tier": "volunteer"
       }
     ]
   },

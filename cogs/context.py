@@ -2,16 +2,22 @@ import discord
 from discord.ext import commands
 from discord import app_commands
 from pathlib import Path
-from datetime import datetime
 import logging
 
 import config
 from context_engine.library_index import ContextLibrary
 from context_engine.builder import build_bundle
-from utils.checks import require_clearance
-from utils.discord_utils import send_report, report_error, text_to_file, ProgressIndicator
+from models.library import TIER_RANKS
 from models.meta import load_threads_ledger, load_entity_glossary, EntityEntry
 from models.requests import ContextBuildRequest
+from utils.checks import (
+    get_user_max_tier,
+    has_any_clearance,
+    require_any_clearance,
+    require_clearance,
+    resolve_member,
+)
+from utils.discord_utils import send_report, report_error, ProgressIndicator
 
 logger = logging.getLogger(__name__)
 
@@ -23,21 +29,53 @@ class ContextEngineCog(commands.GroupCog, group_name="onm-context", group_descri
         logger.info("ContextEngineCog loaded as onm-context group.")
 
     @app_commands.command(name="build", description="Build an AI Context Bundle from all configured sources.")
-    @app_commands.describe(since="Lookback period (e.g., 30d or 2026-05-01)", deliver="How to deliver the bundle",
-                           profile="Profile dictates bundle size ('compact' uses LLM summaries instead of full text)")
-    @app_commands.choices(deliver=[
-        app_commands.Choice(name="DM Me (Default)", value="dm"),
-        app_commands.Choice(name="Save to Host Disk Only", value="save-only")
-    ], profile=[
-        app_commands.Choice(name="Full Text (Huge Context)", value="full"),
-        app_commands.Choice(name="Compact (Summarized)", value="compact"),
-        app_commands.Choice(name="Hybrid (Recent Full, Older Summarized)", value="hybrid")
-    ])
-    @require_clearance("ec_admin", guild_only=False)
-    async def build(self, interaction: discord.Interaction, since: str = None, deliver: str = "dm",
-                    profile: str = "full"):
+    @app_commands.describe(
+        since="Lookback period (e.g., 30d or 2026-05-01)",
+        deliver="How to deliver the bundle",
+        profile="Profile dictates bundle size ('compact' uses LLM summaries instead of full text)",
+        tier="Maximum data clearance tier to include (defaults to your highest allowed role tier)",
+    )
+    @app_commands.choices(
+        deliver=[
+            app_commands.Choice(name="DM Me (Default)", value="dm"),
+            app_commands.Choice(name="Save to Host Disk Only", value="save-only"),
+        ],
+        profile=[
+            app_commands.Choice(name="Full Text (Huge Context)", value="full"),
+            app_commands.Choice(name="Compact (Summarized)", value="compact"),
+            app_commands.Choice(name="Hybrid (Recent Full, Older Summarized)", value="hybrid"),
+        ],
+        tier=[
+            app_commands.Choice(name="Auto (Max Allowed)", value="auto"),
+            app_commands.Choice(name="ONR Dev (Research & Partner Calls)", value="onr_dev"),
+            app_commands.Choice(name="Volunteer", value="volunteer"),
+            app_commands.Choice(name="EC Admin (Full Org)", value="ec"),
+        ],
+    )
+    @require_any_clearance("ec_admin", "onr_dev", guild_only=False)
+    async def build(
+        self,
+        interaction: discord.Interaction,
+        since: str = None,
+        deliver: str = "dm",
+        profile: str = "full",
+        tier: str = "auto",
+    ):
         try:
-            req = ContextBuildRequest(profile=profile, since=since)
+            caller_max_tier = get_user_max_tier(interaction)
+            if not caller_max_tier or caller_max_tier not in ("ec", "onr_dev"):
+                return await interaction.response.send_message(
+                    "❌ Unauthorized: You lack `ec_admin` or `onr_dev` clearance.", ephemeral=True
+                )
+
+            effective_tier = caller_max_tier if tier == "auto" else tier
+            if TIER_RANKS.get(effective_tier, 99) > TIER_RANKS[caller_max_tier]:
+                return await interaction.response.send_message(
+                    f"❌ Unauthorized: Your role is capped at `{caller_max_tier}` (cannot build `{effective_tier}` bundles).",
+                    ephemeral=True,
+                )
+
+            req = ContextBuildRequest(profile=profile, since=since, max_tier=effective_tier)
             self.bot.loop.create_task(self._background_build(interaction, req, deliver))
         except Exception as e:
             await report_error(interaction, e, "Error triggering bundle build")
@@ -50,26 +88,29 @@ class ContextEngineCog(commands.GroupCog, group_name="onm-context", group_descri
             if req.github: steps.append("Fetch GitHub Content")
             steps.append("Compile Bundle")
 
-            progress = ProgressIndicator(interaction, steps, "Building Context Bundle...")
+            progress = ProgressIndicator(interaction, steps, f"Building Context Bundle ({req.max_tier})...")
             await progress.update(0, "⬛")
 
-            doc_str, filepath, size_bytes = await build_bundle(
+            _, filepath, size_bytes = await build_bundle(
                 args=req,
                 caller_name=f"@{interaction.user.name}",
                 lib=self.lib,
-                progress_cb=progress.update
+                progress_cb=progress.update,
             )
             size_kb = size_bytes / 1024
 
             if deliver == "save-only":
-                msg = f"✅ Context bundle saved securely to host at:\n`{filepath}`\nSize: {size_kb:.1f} KB"
+                msg = f"✅ Context bundle (`{req.max_tier}`) saved to host at:\n`{filepath}`\nSize: {size_kb:.1f} KB"
                 await interaction.edit_original_response(content=msg)
             else:
                 await interaction.edit_original_response(
-                    content=f"✅ Bundle built! ({size_kb:.1f} KB). Uploading to DMs...")
+                    content=f"✅ Bundle built (`{req.max_tier}`, {size_kb:.1f} KB). Uploading to DMs...")
                 file = discord.File(filepath)
-                await interaction.user.send(content="Here is your Context Engine Bundle:", file=file)
-                await interaction.edit_original_response(content="✅ Bundle delivered to your DMs.")
+                await interaction.user.send(
+                    content=f"Here is your Context Engine Bundle (`{req.max_tier}`):",
+                    file=file,
+                )
+                await interaction.edit_original_response(content=f"✅ `{req.max_tier}` bundle delivered to your DMs.")
         except Exception as e:
             await report_error(interaction, e, "Error during bundle build")
 
@@ -118,13 +159,14 @@ class ContextEngineCog(commands.GroupCog, group_name="onm-context", group_descri
             await report_error(interaction, e, "Failed to load thread status")
 
     @app_commands.command(name="who-is", description="Look up a person in the entity glossary.")
-    @require_clearance("ec_admin", guild_only=False)
+    @require_any_clearance("ec_admin", "onr_dev", guild_only=False)
     async def who_is(self, interaction: discord.Interaction, name: str):
         try:
             glossary = load_entity_glossary(Path(config.META_DIR) / "entity_glossary.json")
             if not glossary:
                 return await interaction.response.send_message("❌ Glossary not initialized.", ephemeral=True)
 
+            is_ec = has_any_clearance(resolve_member(interaction), "ec_admin")
             name_lower = name.lower()
             for key, data in glossary.items():
                 if not isinstance(data, EntityEntry):
@@ -140,7 +182,7 @@ class ContextEngineCog(commands.GroupCog, group_name="onm-context", group_descri
                     if data.github_username: msg_parts.append(f"**GitHub:** {data.github_username}")
                     if data.fathom_names: msg_parts.append(f"**Fathom Names:** {', '.join(data.fathom_names)}")
                     if data.misheard_as: msg_parts.append(f"**Misheard As:** {', '.join(data.misheard_as)}")
-                    if data.notes: msg_parts.append(f"\n*Notes:* {data.notes}")
+                    if is_ec and data.notes: msg_parts.append(f"\n*Notes:* {data.notes}")
                     return await interaction.response.send_message("\n".join(msg_parts), ephemeral=True)
 
             await interaction.response.send_message(f"❌ Could not find `{name}` in the entity glossary.",

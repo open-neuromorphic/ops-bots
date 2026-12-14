@@ -5,6 +5,7 @@ from pathlib import Path
 from datetime import datetime, timezone
 from typing import Callable, Awaitable
 import config
+from models.library import TIER_RANKS
 from context_engine.library_index import ContextLibrary
 from context_engine.sources.github_source import fetch_github_content
 from context_engine.sources.transcript_source import fetch_transcripts
@@ -16,7 +17,13 @@ from services.github import search_issues
 from services.entity_lookup import resolve_github_author
 
 
-async def _build_active_governance_map() -> str:
+async def _build_active_governance_map(max_tier: str = "ec") -> str:
+    comms_repo = next((r for r in config.GITHUB_REPOS if r.repo == "communications"), None)
+    if comms_repo:
+        max_rank = TIER_RANKS.get(max_tier, TIER_RANKS["ec"])
+        if TIER_RANKS.get(comms_repo.audience_tier, TIER_RANKS["ec"]) > max_rank:
+            return ""
+
     xml = ["<active_governance_state_map>"]
     try:
         open_issues = await search_issues(f"repo:{config.PROD_REPO_OWNER}/communications is:open")
@@ -46,33 +53,50 @@ async def _build_active_governance_map() -> str:
     return "\n".join(xml)
 
 
-def _get_entity_glossary_xml() -> str:
+def _get_entity_glossary_xml(max_tier: str = "ec") -> str:
     path = Path(config.META_DIR) / "entity_glossary.json"
-    if not path.exists(): return "<entity_glossary />"
+    if not path.exists():
+        return "<entity_glossary />"
 
     raw = path.read_text(encoding="utf-8")
     raw = re.sub(r',\s*([\]}])', r'\1', raw)
     try:
         parsed = json.loads(raw)
-        return f"<entity_glossary>\n<![CDATA[\n{json.dumps(parsed, indent=2)}\n]]>\n</entity_glossary>"
+        sanitized = {}
+        for k, v in parsed.items():
+            if k == "known_non_persons" or not isinstance(v, dict):
+                sanitized[k] = v
+                continue
+            entry_copy = dict(v)
+            entry_copy.pop("verification_token", None)
+            entry_copy.pop("verification_status", None)
+            if max_tier != "ec":
+                entry_copy.pop("notes", None)
+            sanitized[k] = entry_copy
+        return f"<entity_glossary>\n<![CDATA[\n{json.dumps(sanitized, indent=2)}\n]]>\n</entity_glossary>"
     except json.JSONDecodeError:
+        if max_tier != "ec":
+            return "<entity_glossary />"
         return f"<entity_glossary>\n<![CDATA[\n{raw}\n]]>\n</entity_glossary>"
 
 
-async def build_bundle(args: ContextBuildRequest, caller_name: str, lib: ContextLibrary,
-                       progress_cb: Callable[[int, str], Awaitable[None]] = None):
+async def build_bundle(
+    args: ContextBuildRequest,
+    caller_name: str,
+    lib: ContextLibrary,
+    progress_cb: Callable[[int, str], Awaitable[None]] = None,
+):
     timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    max_tier = args.max_tier
 
     doc = [f'<onm_context_bundle timestamp="{timestamp}">']
 
-    discord_entries = lib.query(source_type="discord_history")
-    latest_discord = max((e.date for e in discord_entries), default="Unknown") if discord_entries else "Unknown"
-
     doc.append("<metadata>")
     doc.append(f"  <profile>{escape_xml(args.profile)}</profile>")
+    doc.append(f"  <max_tier>{escape_xml(max_tier)}</max_tier>")
     doc.append("  <parameters>")
     doc.append(f"    <since>{escape_xml(args.since or 'None')}</since>")
-    doc.append(f"    <lookback_window_days>30</lookback_window_days>")
+    doc.append("    <lookback_window_days>30</lookback_window_days>")
     doc.append("  </parameters>")
 
     stats = []
@@ -82,7 +106,9 @@ async def build_bundle(args: ContextBuildRequest, caller_name: str, lib: Context
     if args.discord:
         if progress_cb: await progress_cb(step_idx, "🟦")
         keys = [args.discord] if args.discord != "all" else ["all"]
-        discord_content, doc_count = fetch_discord_history(lib, keys, args.since, args.profile)
+        discord_content, doc_count = fetch_discord_history(
+            lib, keys, args.since, args.profile, max_tier=max_tier
+        )
         if discord_content.strip():
             safe_content, _ = scan_and_redact(discord_content)
             content_chunks.append(f"<discord_channels>\n{safe_content}\n</discord_channels>")
@@ -92,8 +118,9 @@ async def build_bundle(args: ContextBuildRequest, caller_name: str, lib: Context
 
     if args.transcripts:
         if progress_cb: await progress_cb(step_idx, "🟦")
-        transcript_content, count = fetch_transcripts(lib, tags=args.transcripts, since=args.since,
-                                                      profile=args.profile)
+        transcript_content, count = fetch_transcripts(
+            lib, tags=args.transcripts, since=args.since, profile=args.profile, max_tier=max_tier
+        )
         if transcript_content.strip():
             safe_content, _ = scan_and_redact(transcript_content)
             content_chunks.append(f"<meeting_transcripts>\n{safe_content}\n</meeting_transcripts>")
@@ -105,7 +132,9 @@ async def build_bundle(args: ContextBuildRequest, caller_name: str, lib: Context
         if progress_cb: await progress_cb(step_idx, "🟦")
         gh_mode = args.github_mode
         since_dt = datetime.strptime(args.since, "%Y-%m-%d") if args.since else None
-        gh_content, count = await fetch_github_content(args.github, mode=gh_mode, since_dt=since_dt)
+        gh_content, count = await fetch_github_content(
+            args.github, mode=gh_mode, since_dt=since_dt, max_tier=max_tier
+        )
         if gh_content.strip():
             safe_content, _ = scan_and_redact(gh_content)
             content_chunks.append(safe_content)
@@ -120,10 +149,11 @@ async def build_bundle(args: ContextBuildRequest, caller_name: str, lib: Context
     doc.append("  </statistics>")
     doc.append("</metadata>\n")
 
-    doc.append(_get_entity_glossary_xml() + "\n")
+    doc.append(_get_entity_glossary_xml(max_tier=max_tier) + "\n")
 
-    state_map = await _build_active_governance_map()
-    doc.append(state_map + "\n")
+    state_map = await _build_active_governance_map(max_tier=max_tier)
+    if state_map:
+        doc.append(state_map + "\n")
 
     doc.append("<operational_data>\n")
     doc.extend(content_chunks)
@@ -131,13 +161,12 @@ async def build_bundle(args: ContextBuildRequest, caller_name: str, lib: Context
 
     doc.append("</onm_context_bundle>")
 
-    final_str = "\n".join(doc)
-    final_str = final_str.replace('\r\n', '\n')  # Final aggressive CRLF sanitization pass
+    final_str = "\n".join(doc).replace('\r\n', '\n')
 
     out_dir = os.path.join(config.ARTIFACTS_DIR, "bundles")
     os.makedirs(out_dir, exist_ok=True)
     ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-    out_filepath = os.path.join(out_dir, f"onm_context_{ts}.xml")
+    out_filepath = os.path.join(out_dir, f"onm_context_{max_tier}_{ts}.xml")
 
     with open(out_filepath, "w", encoding="utf-8") as f:
         f.write(final_str)
@@ -160,6 +189,7 @@ async def get_or_create_global_bundle(lib: ContextLibrary, force_rebuild: bool =
         github="all",
         github_mode="docs",
         since=None,
+        max_tier="ec",
         dry_run=False,
         out=None
     )

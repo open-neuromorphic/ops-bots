@@ -74,6 +74,7 @@ CORE_FILES = [
     "models/requests.py",
     "models/taxonomies.py",
     "models/onr.py",
+    "models/fireflies.py",
     "context_engine/",
     "requirements.txt",
     "config.py",

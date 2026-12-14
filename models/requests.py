@@ -1,5 +1,7 @@
 from pydantic import BaseModel
 from typing import Optional, Literal, Dict, Any
+from models.library import AudienceTier
+
 
 class ContextBuildRequest(BaseModel):
     profile: Literal["full", "compact", "hybrid"]
@@ -8,12 +10,15 @@ class ContextBuildRequest(BaseModel):
     github: str = "all"
     github_mode: str = "both"
     since: Optional[str] = None
+    max_tier: AudienceTier = "ec"
     dry_run: bool = False
     out: Optional[str] = None
+
 
 class ConversationMessage(BaseModel):
     role: str
     content: str
+
 
 class LLMRequest(BaseModel):
     task_type: Literal["strong", "fast"]
@@ -21,7 +26,7 @@ class LLMRequest(BaseModel):
     system: Optional[str] = None
     tools: Optional[list[Dict[str, Any]]] = None
     conversation: Optional[list[ConversationMessage]] = None
-    multimodal_data: Optional[list[Dict[str, str]]] = None  # Expected format: [{"mime_type": "image/jpeg", "data": "<base64_string>"}]
+    multimodal_data: Optional[list[Dict[str, str]]] = None
     max_tokens: int = 8000
     response_schema: Optional[Dict[str, Any]] = None
     thinking_level: Literal["minimal", "low", "medium", "high"] = "high"

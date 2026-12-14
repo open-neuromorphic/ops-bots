@@ -1,6 +1,7 @@
 import os
 import json
 from pathlib import Path
+from typing import Literal
 from pydantic import BaseModel
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -36,6 +37,7 @@ class Settings(BaseSettings):
     )
 
     FATHOM_API_KEY: str | None = None
+    FIREFLIES_API_KEY: str | None = None
     LIBRARY_BASE_DIR: str = "~/Documents/onm-library"
 
     LLM_STRONG_MODEL: str = "gemini-3.5-flash"
@@ -61,6 +63,7 @@ class Settings(BaseSettings):
 
     EC_ADMIN_ROLE_IDS: str = ""
     CONTEXT_ENGINE_ALLOWED_ROLE_IDS: str = ""
+    ONR_DEV_ROLE_IDS: str = ""
     VOLUNTEER_TECHNICAL_ROLE_IDS: str = ""
     VOLUNTEER_CONTENT_ROLE_IDS: str = ""
 
@@ -97,6 +100,10 @@ CALENDAR_ID: str = get_conf("google.calendar_id", "primary")
 
 FATHOM_BASE_URL: str = "https://api.fathom.ai/external/v1"
 FATHOM_EXCLUDED_RECORDING_IDS: list[str] = []
+FIREFLIES_API_URL: str = "https://api.fireflies.ai/graphql"
+FIREFLIES_QUOTA_MINUTES: int = int(get_conf("fireflies.quota_minutes", 400))
+FIREFLIES_ALERT_MINUTES: int = int(get_conf("fireflies.alert_threshold_minutes", 320))
+FIREFLIES_CLASSIFICATION_RULES: list[dict] = get_conf("fireflies.classification_rules", [])
 ARXIV_BASE_URL: str = "http://export.arxiv.org/api/query"
 
 LIBRARY_BASE_DIR: str = os.path.expanduser(settings.LIBRARY_BASE_DIR)
@@ -105,6 +112,13 @@ SOURCES_DIR: str = os.path.join(LIBRARY_BASE_DIR, "sources")
 EC_MEETINGS_DIR: str = os.path.join(SOURCES_DIR, "ec_meetings")
 FATHOM_RAW_DIR: str = os.path.join(SOURCES_DIR, "fathom", "raw")
 FATHOM_FMT_DIR: str = os.path.join(SOURCES_DIR, "fathom", "formatted")
+FIREFLIES_DIR: str = os.path.join(SOURCES_DIR, "fireflies")
+FIREFLIES_RAW_DIR: str = os.path.join(FIREFLIES_DIR, "raw")
+FIREFLIES_FMT_DIR: str = os.path.join(FIREFLIES_DIR, "formatted")
+FIREFLIES_BLANKS_DIR: str = os.path.join(FIREFLIES_DIR, "blanks")
+FIREFLIES_LEGACY_EXPORT_DIR: str = os.path.join(LIBRARY_BASE_DIR, "fireflies-export")
+ONR_TRANSCRIPTS_DIR: str = os.path.join(SOURCES_DIR, "onr_transcripts")
+DRAFTS_RESEARCH_TRANSCRIPTS_DIR: str = os.path.join(LIBRARY_BASE_DIR, "drafts", "research", "transcripts")
 GITHUB_DATA_DIR: str = os.path.join(SOURCES_DIR, "github")
 DISCORD_LOGS_DIR: str = os.path.join(SOURCES_DIR, "discord")
 
@@ -129,8 +143,14 @@ def _parse_ids(val: str) -> list[int]:
     return [int(x.strip()) for x in val.split(",") if x.strip().isdigit()]
 
 
+_raw_onr_dev_roles = get_conf("discord.onr_dev_role_ids", [])
+_onr_dev_ids = sorted(
+    set(_parse_ids(settings.ONR_DEV_ROLE_IDS) + [int(r) for r in _raw_onr_dev_roles if str(r).isdigit()])
+)
+
 OPERATION_ROLES: dict[str, list[int]] = {
     "ec_admin": _parse_ids(settings.EC_ADMIN_ROLE_IDS or settings.CONTEXT_ENGINE_ALLOWED_ROLE_IDS),
+    "onr_dev": _onr_dev_ids,
     "volunteer_technical": _parse_ids(settings.VOLUNTEER_TECHNICAL_ROLE_IDS),
     "volunteer_content": _parse_ids(settings.VOLUNTEER_CONTENT_ROLE_IDS),
 }
@@ -141,6 +161,7 @@ class DiscordChannelSource(BaseModel):
     channel_id: int | None = None
     channel_name: str | None = None
     category_tag: str
+    audience_tier: Literal["public", "volunteer", "onr_dev", "ec"] = "ec"
 
 
 class GitHubRepoSource(BaseModel):
@@ -148,6 +169,7 @@ class GitHubRepoSource(BaseModel):
     owner: str
     repo: str
     modes: tuple[str, ...]
+    audience_tier: Literal["public", "volunteer", "onr_dev", "ec"] = "ec"
 
 
 _raw_channels = get_conf("discord.channels", [])

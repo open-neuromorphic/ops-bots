@@ -1,7 +1,7 @@
-import asyncio
 from datetime import datetime, timezone
 import logging
 from config import GITHUB_REPOS
+from models.library import TIER_RANKS
 from pipeline.ingest.github_repo import fetch_markdown
 from pipeline.ingest.github_activity import fetch_activity
 from context_engine.formatter import escape_xml, cdata_wrap, normalize_crlf
@@ -9,11 +9,22 @@ from context_engine.formatter import escape_xml, cdata_wrap, normalize_crlf
 logger = logging.getLogger(__name__)
 
 
-async def fetch_github_content(keys_str: str, mode: str, since_dt: datetime | None) -> tuple[str, int]:
+async def fetch_github_content(
+    keys_str: str,
+    mode: str,
+    since_dt: datetime | None,
+    max_tier: str = "ec",
+) -> tuple[str, int]:
     keys = keys_str.split(",") if keys_str and keys_str != "all" else None
-    targets = GITHUB_REPOS
-    if keys: targets = [r for r in GITHUB_REPOS if r.key in keys]
-    if not targets: return "", 0
+    max_rank = TIER_RANKS.get(max_tier, TIER_RANKS["ec"])
+    targets = [
+        r for r in GITHUB_REPOS
+        if TIER_RANKS.get(getattr(r, "audience_tier", "ec"), TIER_RANKS["ec"]) <= max_rank
+    ]
+    if keys:
+        targets = [r for r in targets if r.key in keys]
+    if not targets:
+        return "", 0
 
     bundle_content = []
 
@@ -52,7 +63,7 @@ async def fetch_github_content(keys_str: str, mode: str, since_dt: datetime | No
             except Exception as e:
                 logger.warning(f"Error fetching activity for {repo_conf.repo}: {e}")
 
-        repo_xml.append(f'</repository>')
+        repo_xml.append('</repository>')
         bundle_content.append("\n".join(repo_xml))
 
     return "\n".join(bundle_content), len(targets)
