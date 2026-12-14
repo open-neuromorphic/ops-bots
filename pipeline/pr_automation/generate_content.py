@@ -1,234 +1,169 @@
-#!/usr/bin/env python3
-import argparse
+import json
+import logging
+import base64
 import os
-import re
-import sys
-from pathlib import Path
-from datetime import datetime
-import fnmatch
+from pydantic import BaseModel, Field
+from datetime import datetime, timezone
+from services.llm import route_with_retry, TaskType
+from models.requests import LLMRequest
+from pipeline.pr_automation.fetch_issue import IssueContext
+from pipeline.pr_automation.build_context import build_prompt_context
+from pipeline.pr_automation.fetch_images import extract_image_candidates, download_image, verify_image_bytes, \
+    ImageDownloadError, ImageCandidate
+from utils.template import render_template
+from services.cache import put as cache_put
 
-PROJECT_ROOT = Path(".").resolve()
-sys.path.insert(0, str(PROJECT_ROOT))
+logger = logging.getLogger(__name__)
 
-from core.manifest import BOTS, CORE_FILES
+class ImageDecision(BaseModel):
+    candidate_id: str
+    role: str
+    confidence: str
+    reasoning: str
+    target_path: str | None = None
 
-TMP_DIR = PROJECT_ROOT / "tmp"
-FULL_OUTPUT_FILE = TMP_DIR / "discord-bot-code-dump.md"
+class PRDraftResponse(BaseModel):
+    target_path: str = Field(
+        description="The relative file path in the repo to create or update. For new content, this MUST be a Hugo Page Bundle path ending in /index.md (e.g., content/neuromorphic-computing/software/my-tool/index.md).")
+    pr_title: str = Field(description="A descriptive title for the Pull Request.")
+    pr_body: str = Field(description="A short description for the PR body, mentioning Fixes #ISSUE_NUMBER.")
+    image_decisions: list[ImageDecision] = Field(default_factory=list,
+                                                 description="Classification logic for any candidate images.")
+    markdown_content: str = Field(
+        description="The FULL raw markdown content for the file, including the YAML frontmatter block.")
 
-EXCLUDED_DIRS = [
-    ".git", ".idea", ".vscode", "__pycache__",
-    ".venv", "venv", "tmp", "node_modules", "logs", "secrets"
-]
+class ImageAsset(BaseModel):
+    target_path: str
+    cache_key: str
+    source_url: str
+    role: str
+    content_type: str
+    size_bytes: int
 
-EXCLUDED_FILES_PATTERNS = [
-    ".DS_Store", "*.pyc", "*~", "discord-bot-code-dump.md", "package-lock.json",
-    "credentials.json", "token*.json"
-]
+class ContentDraft(BaseModel):
+    issue_ref: str
+    target_path: str
+    content: str
+    branch_name: str
+    pr_title: str
+    pr_body: str
+    generated_at: str
+    model_used: str
+    image_assets: list[ImageAsset] = []
+    image_warnings: list[str] = []
+    discovered_candidates: list[ImageCandidate] = []
+    author_discord_handle: str = "Unknown"
 
-INCLUDE_PATTERNS = [
-    "*.py", "*.pyi", "requirements.txt", "CLAUDE.md", "README.md", "*.j2", "*.json", "*.env.example"
-]
+async def generate_draft(issue: IssueContext) -> ContentDraft:
+    raw_image_candidates = extract_image_candidates(issue)
+    valid_candidates = []
+    multimodal_data = []
+    prefetched_images = {}
+    image_warnings = []
 
-PEM_PRIVATE_KEY_RE = re.compile(r"-----BEGIN\s+(?:[A-Z0-9]+\s+)*PRIVATE KEY-----")
-JSON_SECRET_VALUE_RE = re.compile(r'"(?:client_secret|refresh_token|private_key)"\s*:\s*"[^"]{8,}"', re.IGNORECASE)
-PY_SECRET_ASSIGN_RE = re.compile(r'(?i)\b(?:client_secret|refresh_token|private_key)\s*=\s*["\'][A-Za-z0-9/+=._-]{16,}["\']')
+    for candidate in raw_image_candidates:
+        try:
+            img_bytes, content_type = await download_image(candidate.url)
+            verify_image_bytes(img_bytes)
 
+            b64_data = base64.b64encode(img_bytes).decode("utf-8")
+            multimodal_data.append({"mime_type": content_type, "data": b64_data})
 
-def log(message):
-    print(f"[CONTEXT GEN] {message}", file=sys.stderr)
+            valid_candidates.append(candidate)
+            prefetched_images[candidate.candidate_id] = (img_bytes, content_type)
+        except ImageDownloadError as e:
+            logger.warning(f"Skipping vision pre-fetch for {candidate.candidate_id}: {e}")
+            image_warnings.append(f"Could not load `{candidate.candidate_id}` for vision check: {e}")
 
+    prompt_context = await build_prompt_context(issue, valid_candidates)
 
-def should_ignore(path: Path, root: Path) -> bool:
-    relative_path_str = str(path.relative_to(root))
-    if any(part in EXCLUDED_DIRS for part in Path(relative_path_str).parts):
-        return True
-    if any(fnmatch.fnmatch(path.name, pattern) for pattern in EXCLUDED_FILES_PATTERNS):
-        return True
-    return False
+    if valid_candidates:
+        prompt_context += "\nNOTE: The images attached to this prompt correspond exactly, in order, to the candidate IDs listed above."
 
+    system_prompt = render_template("prompts/pr_generate.j2")
 
-def should_include(filename: str) -> bool:
-    return any(fnmatch.fnmatch(filename.lower(), pattern.lower()) for pattern in INCLUDE_PATTERNS)
-
-
-def get_bot_allowed_paths(bot_name: str) -> list[str]:
-    """Generates a list of valid files/directories based on the bot's manifest."""
-    manifest = BOTS[bot_name]
-    paths = ["README.md", "CLAUDE.md", ".env.example", manifest.entrypoint]
-
-    for cog in manifest.cogs:
-        paths.append(cog.replace(".", "/") + ".py")
-
-    paths.extend(manifest.dependencies)
-    paths.extend(CORE_FILES)
-    return paths
-
-
-def is_path_in_bot_scope(file_path: Path, allowed_paths: list[str]) -> bool:
-    """Checks if a file path falls under the allowed directories/files for the selected bot."""
-    rel_path = file_path.relative_to(PROJECT_ROOT).as_posix()
-    for allowed in allowed_paths:
-        if allowed.endswith('/') and rel_path.startswith(allowed):
-            return True
-        if rel_path == allowed:
-            return True
-    return False
-
-
-def find_relevant_files(root: Path, scope_dir: str = None, bot_name: str = None) -> list[Path]:
-    relevant_files = []
-    scan_root = root / scope_dir if scope_dir else root
-    if not scan_root.exists():
-        log(f"Error: Target directory {scan_root} does not exist.")
-        return []
-
-    allowed_paths = get_bot_allowed_paths(bot_name) if bot_name else None
-
-    if allowed_paths:
-        log(f"Scoping context strictly to bot profile: '{bot_name}'")
-
-    log(f"Scanning directory: {scan_root}")
-    for current_dir_str, dir_names, file_names in os.walk(scan_root, topdown=True):
-        current_path = Path(current_dir_str)
-        dir_names[:] = [d for d in dir_names if d not in EXCLUDED_DIRS and not d.startswith('.')]
-
-        for filename in file_names:
-            file_path = current_path / filename
-            if should_ignore(file_path, root):
-                continue
-            if should_include(filename):
-                if allowed_paths and not is_path_in_bot_scope(file_path, allowed_paths):
-                    continue
-                relevant_files.append(file_path)
-
-    relevant_files.sort()
-    log(f"Found {len(relevant_files)} relevant project files.")
-    return relevant_files
-
-
-def get_markdown_lang(filename: str) -> str:
-    ext = Path(filename).suffix.lower()
-    if ext in [".py", ".pyi"]:
-        return "python"
-    elif ext == ".env" or filename.startswith(".env"):
-        return "env"
-    elif ext in [".txt", ".md"]:
-        return "markdown"
-    elif ext == ".json":
-        return "json"
-    elif ext == ".j2":
-        return "jinja"
-    return ""
-
-
-def should_skip_content(filename: str, content: str) -> bool:
-    if filename in ["generate_context.py", "formatter.py", "test_extractors.py"]:
-        return False
-    return bool(
-        PEM_PRIVATE_KEY_RE.search(content)
-        or JSON_SECRET_VALUE_RE.search(content)
-        or PY_SECRET_ASSIGN_RE.search(content)
+    req = LLMRequest(
+        task_type=TaskType.STRONG.value,
+        prompt=prompt_context,
+        system=system_prompt,
+        response_schema=PRDraftResponse.model_json_schema(),
+        multimodal_data=multimodal_data if multimodal_data else None,
+        confidential=False
     )
 
-
-def generate_header(bot_name: str = None) -> str:
-    scope_notice = f"**Scope:** Restricted to `{bot_name}` and core dependencies.\n" if bot_name else ""
-    return f"""# Project Context (Full Checkpoint)
-
-This file contains the content of key configuration, source code, and module files for the project. Image files are listed by path only. This serves as a full checkpoint.
-
-**Project Root:** `{PROJECT_ROOT}`  
-**Generated on:** `{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}` 
-{scope_notice}
-### CRITICAL AI CODING REQUIREMENTS:
-1. **Token Efficiency:** DO NOT use decorative comment blocks (e.g., `// ---------`). Keep comments dense.
-2. **No File Headers:** Just provide the raw code inside the markdown fenced block. Provide filename before block.
-3. **Commit Messages:** Provide commit message at end of response with **WHY** and **GOAL** of code changes
-4. **Complete Files:** Always provide complete file content in responses — never truncated snippets or diff
-5. If we are copying or moving files, provide the bash command to accomplish this
-6. If there are follow up, todo, or testing steps needed, include these at the end of response.
-
----
-"""
-
-
-def generate_footer() -> str:
-    return "\n--- END OF PROJECT CONTEXT ---"
-
-
-def create_context_file(scope_dir: str = None, bot_name: str = None):
-    log(f"Project Root: {PROJECT_ROOT}")
-
-    output_filename = f"context-{bot_name}.md" if bot_name else "discord-bot-code-dump.md"
-    target_output_file = TMP_DIR / output_filename
+    response = await route_with_retry(req, max_attempts=4)
 
     try:
-        TMP_DIR.mkdir(parents=True, exist_ok=True)
-    except OSError as e:
-        log(f"Error: Could not create output directory {TMP_DIR}: {e}")
-        sys.exit(1)
+        draft_response = PRDraftResponse.model_validate_json(response.content)
 
-    files_to_process = find_relevant_files(PROJECT_ROOT, scope_dir, bot_name)
+        clean_path = os.path.normpath(draft_response.target_path.lstrip("/"))
+        if ".." in clean_path or clean_path.startswith("/") or "\\" in clean_path:
+            raise ValueError(f"Security Alert: LLM attempted path traversal: {clean_path}")
 
-    readme_path = PROJECT_ROOT / "README.md"
-    if readme_path in files_to_process:
-        files_to_process.remove(readme_path)
-        files_to_process.insert(0, readme_path)
-    elif readme_path.exists() and not scope_dir:
-        files_to_process.insert(0, readme_path)
+        if not clean_path.startswith("content/"):
+            draft_response.target_path = f"content/{clean_path}"
+        else:
+            draft_response.target_path = clean_path
 
-    log(f"Generating context file: {target_output_file.relative_to(PROJECT_ROOT)}")
-    header = generate_header(bot_name)
-    footer = generate_footer()
+        if not draft_response.target_path.endswith(".md"):
+            if not draft_response.target_path.endswith("/"):
+                draft_response.target_path += "/"
+            draft_response.target_path += "index.md"
+        elif draft_response.target_path.endswith(".md") and not draft_response.target_path.endswith(
+                "index.md") and not draft_response.target_path.endswith("_index.md"):
+            base = draft_response.target_path[:-3]
+            draft_response.target_path = f"{base}/index.md"
 
-    try:
-        with open(target_output_file, "w", encoding="utf-8") as outfile:
-            outfile.write(header + "\n")
-            for file_path in files_to_process:
-                relative_path = file_path.relative_to(PROJECT_ROOT)
-                log(f"  Adding content of: {relative_path.as_posix()}")
-                lang = get_markdown_lang(file_path.name)
-                outfile.write(f"**{relative_path.as_posix()}**\n")
+    except Exception as e:
+        raise ValueError(f"Failed to parse or secure LLM structured output: {e}\nRaw output:\n{response.content[:500]}...")
 
-                try:
-                    content = file_path.read_text(encoding="utf-8", errors="ignore")
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+    draft_id = f"{issue.owner}-{issue.repo}-{issue.number}"
 
-                    if should_skip_content(file_path.name, content):
-                        log(f"Warning: Skipped {relative_path} due to suspicious secret patterns.")
-                        outfile.write(
-                            f"> **SKIPPED `{relative_path.as_posix()}`: Suspicious secret patterns detected.**\n\n")
-                        continue
+    image_assets = []
+    accepted_candidates = [d for d in draft_response.image_decisions if
+                           d.role in ("logo_primary", "logo_dark_variant") and d.confidence in ("high", "medium")]
+    seen_roles = set()
+    filtered_candidates = []
 
-                    if ".env" in file_path.name:
-                        outfile.write("> **WARNING: Config file (POTENTIAL SECRETS - HANDLE WITH CARE)**\n")
-                    outfile.write(f"```{lang}\n{content}")
-                    if content and not content.endswith("\n"): outfile.write("\n")
-                    outfile.write("```\n\n")
-                except Exception as e:
-                    log(f"Warning: Failed to read content from {relative_path}: {e}")
-                    outfile.write(f"> **FAILED TO READ/DECODE `{relative_path.as_posix()}`**\n\n")
-            outfile.write(footer + "\n")
-    except IOError as e:
-        log(f"Error: Could not write to output file {target_output_file}: {e}")
-        sys.exit(1)
+    for decision in accepted_candidates:
+        if decision.role not in seen_roles:
+            filtered_candidates.append(decision)
+            seen_roles.add(decision.role)
+        else:
+            image_warnings.append(f"Ignored duplicate {decision.role} designation for {decision.candidate_id}.")
 
-    file_size = target_output_file.stat().st_size
-    log(f"Successfully generated context file: {target_output_file.relative_to(PROJECT_ROOT)} ({file_size} bytes)")
+    for decision in draft_response.image_decisions:
+        if decision.confidence == "low" or decision.role == "unclear":
+            image_warnings.append(
+                f"Image {decision.candidate_id} was marked unclear/low confidence by vision model. Requires human review.")
 
+    candidate_dict = {c.candidate_id: c for c in valid_candidates}
+    for decision in filtered_candidates:
+        candidate = candidate_dict.get(decision.candidate_id)
+        if not candidate or candidate.candidate_id not in prefetched_images:
+            continue
 
-def main():
-    parser = argparse.ArgumentParser(description="Generate a context file with project source code for AI analysis.")
-    parser.add_argument("--dir", type=str, help="Specific directory to scope context generation", default=None)
-    parser.add_argument("--bot", type=str, help="Scope context to a specific bot defined in core/manifest.py",
-                        default=None)
-    args = parser.parse_args()
+        img_bytes, content_type = prefetched_images[candidate.candidate_id]
+        cache_key = f"{decision.candidate_id}_{ts}.bin"
+        cache_put(f"{draft_id}_{cache_key}", img_bytes, subdir="pr_drafts")
 
-    if args.bot and args.bot not in BOTS:
-        log(f"Error: Bot '{args.bot}' not found in core.manifest.BOTS.")
-        sys.exit(1)
+        image_assets.append(ImageAsset(
+            target_path=decision.target_path or f"content/{decision.candidate_id}.png",
+            cache_key=cache_key,
+            source_url=candidate.url, role=decision.role, content_type=content_type, size_bytes=len(img_bytes)
+        ))
 
-    create_context_file(args.dir, args.bot)
-
-
-if __name__ == "__main__":
-    main()
+    return ContentDraft(
+        issue_ref=draft_id,
+        target_path=draft_response.target_path,
+        content=draft_response.markdown_content,
+        branch_name=f"bot/issue-{issue.number}",
+        pr_title=draft_response.pr_title,
+        pr_body=draft_response.pr_body,
+        generated_at=ts,
+        model_used=response.model_used,
+        image_assets=image_assets,
+        image_warnings=image_warnings,
+        discovered_candidates=valid_candidates,
+    )
