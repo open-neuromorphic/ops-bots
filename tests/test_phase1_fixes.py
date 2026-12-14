@@ -4,6 +4,7 @@ import os
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
+import discord
 import pytest
 
 import config
@@ -20,7 +21,7 @@ from models.requests import ContextBuildRequest
 from ops.sync_sources import sync_all_sources
 from pipeline.ingest.discord_history import sync_recent_discord_months
 from pipeline.pr_automation.fetch_issue import IssueContext
-from pipeline.pr_automation.generate_content import generate_draft
+from pipeline.pr_automation.generate_content import ContentDraft, generate_draft
 from pipeline.summarize.transcript import summarize_stale_transcripts
 from services.cache import is_summary_stale
 from services.github import FileWrite, push_draft_via_git
@@ -166,6 +167,7 @@ def test_parse_since_utc_and_bundle_build_with_relative_and_date_since(isolated_
 
 
 def test_menu_content_ops_custom_id_under_100_and_repo_guard(isolated_env, monkeypatch):
+    monkeypatch.setattr(config, "PROD_REPO_OWNER", "open-neuromorphic")
     monkeypatch.setattr(config, "PROD_REPO_NAME", "open-neuromorphic.github.io")
     long_draft_id = "open-neuromorphic-open-neuromorphic.github.io-504_20261214123456"
     draft_payload = {
@@ -198,9 +200,12 @@ def test_menu_content_ops_custom_id_under_100_and_repo_guard(isolated_env, monke
             data_context={"current_repo": "open-neuromorphic.github.io"},
         )
         interaction = MagicMock()
+        interaction.type = discord.InteractionType.component
         interaction.response.is_done.return_value = False
         interaction.response.edit_message = AsyncMock()
         interaction.response.send_message = AsyncMock()
+        interaction.followup.send = AsyncMock()
+        interaction.edit_original_response = AsyncMock()
 
         with patch("cogs.menu_content_ops.update_menu_message", AsyncMock()) as mock_update:
             await handle_view_issue(interaction, session, "504")
@@ -212,14 +217,14 @@ def test_menu_content_ops_custom_id_under_100_and_repo_guard(isolated_env, monke
                 assert len(item.custom_id) <= 100
         assert session.data_context["draft_map"]["504"] == long_draft_id
 
-        mock_pr_cog = MagicMock()
-        mock_pr_cog._background_approve = AsyncMock()
-        interaction.client.get_cog.return_value = mock_pr_cog
-        interaction.client.loop = asyncio.get_running_loop()
+        draft_obj = ContentDraft.model_validate(draft_payload)
+        with patch("cogs.menu_content_ops.run_publish_draft", AsyncMock(return_value=(draft_obj, "🎉 PR Created"))) as mock_pub, \
+             patch("cogs.menu_content_ops.update_menu_message", AsyncMock()):
+            await handle_approve_draft(interaction, session, "504")
 
-        await handle_approve_draft(interaction, session, "504")
-        await asyncio.sleep(0)
-        mock_pr_cog._background_approve.assert_awaited_once_with(interaction, long_draft_id)
+        mock_pub.assert_awaited_once_with(long_draft_id)
+        interaction.response.send_message.assert_not_called()
+        interaction.followup.send.assert_not_called()
 
         comms_session = MenuSession(
             session_id="efgh5678",
@@ -227,10 +232,11 @@ def test_menu_content_ops_custom_id_under_100_and_repo_guard(isolated_env, monke
             owner_id=1,
             data_context={"current_repo": "communications"},
         )
-        interaction.response.send_message.reset_mock()
-        await handle_generate_draft(interaction, comms_session, "504")
-        interaction.response.send_message.assert_awaited_once()
-        assert "only supported for" in interaction.response.send_message.await_args.args[0]
+        with patch("cogs.menu_content_ops.update_menu_message", AsyncMock()) as mock_comms_update:
+            await handle_generate_draft(interaction, comms_session, "504")
+
+        interaction.response.send_message.assert_not_called()
+        assert "only supported for" in mock_comms_update.await_args.args[1].content
 
     asyncio.run(_run())
 
