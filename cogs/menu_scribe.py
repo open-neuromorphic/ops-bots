@@ -21,10 +21,10 @@ from utils.menu_framework import (
 )
 from context_engine.library_index import ContextLibrary
 from context_engine.builder import build_bundle
-from services.cache import is_stale
+from services.cache import is_summary_stale
 from ops.sync_sources import sync_all_sources
 from ops.sync_snapshot_docs import sync_snapshots
-from pipeline.ingest.discord_history import fetch_monthly_channel_history
+from pipeline.ingest.discord_history import sync_recent_discord_months
 from pipeline.ingest.fireflies import (
     alert_store,
     fetch_quota,
@@ -36,6 +36,7 @@ from pipeline.ingest.fireflies import (
 from pipeline.summarize.transcript import summarize_stale_transcripts
 
 logger = logging.getLogger(__name__)
+_library_sync_lock = asyncio.Lock()
 
 
 def load_queue() -> list[dict]:
@@ -172,8 +173,9 @@ async def handle_ff_sync(interaction: discord.Interaction, session: MenuSession,
         await interaction.response.defer(ephemeral=True)
 
     try:
-        res = await sync_fireflies()
-        updated, skipped, _ = await asyncio.to_thread(sync_all_sources)
+        async with _library_sync_lock:
+            res = await sync_fireflies()
+            updated, skipped, _ = await asyncio.to_thread(sync_all_sources)
         q_str = f"{res.quota.minutes_consumed:.1f}/{config.FIREFLIES_QUOTA_MINUTES}m" if res.quota else "n/a"
         session.data_context["ff_log"] = (
             f"Sync complete | Quota: {q_str}\n"
@@ -274,7 +276,7 @@ async def handle_nav_bundles(interaction: discord.Interaction, session: MenuSess
             if source_p and source_p.exists():
                 if not e.summary_path or not Path(e.summary_path).exists():
                     unsummarized += 1
-                elif is_stale(e, source_p):
+                elif is_summary_stale(e, source_p):
                     stale += 1
 
     latest_discord_date = max(discord_dates) if discord_dates else "None"
@@ -335,7 +337,7 @@ async def handle_nav_settings(interaction: discord.Interaction, session: MenuSes
     await session_store.put_async(session.session_id, session)
 
     content = "⚙️ **Context Engine Settings**\n\n"
-    content += "- **Full System Sync**: Pulls live Discord activity, Fireflies transcripts, GitHub snapshot docs, and indexes sources.\n"
+    content += "- **Full System Sync**: Pulls live Discord activity (current & unfinalized prior months), Fireflies transcripts, GitHub snapshot docs, and indexes sources.\n"
     content += "- **Flush Caches**: Clears temporary AI context and pipeline caches. Run this if identity mappings or GitHub payloads appear stale.\n\n"
 
     sync_log = session.data_context.get("sync_log")
@@ -407,7 +409,7 @@ async def handle_run_full_sync(interaction: discord.Interaction, session: MenuSe
         await interaction.response.defer(ephemeral=True)
 
     steps = [
-        "Pull Live Discord Data (Current Month)",
+        "Pull Live Discord Data (Current & Unfinalized Months)",
         "Pull Fireflies Transcripts",
         "Pull GitHub Snapshot Docs",
         "Sync Local Files & Index to Library Schema"
@@ -416,44 +418,39 @@ async def handle_run_full_sync(interaction: discord.Interaction, session: MenuSe
     await progress.update(0, "🟦")
 
     combined_logs = []
-    current_month = datetime.now(timezone.utc).strftime("%Y-%m")
-    discord_pulled = 0
-    for chan in config.DISCORD_CHANNELS:
-        try:
-            await fetch_monthly_channel_history(chan.key, current_month, force_refresh=True,
-                                                bot_client=interaction.client)
-            discord_pulled += 1
-        except Exception as e:
-            logger.error(f"Failed to fetch {chan.key}: {e}")
-            combined_logs.append(f"❌ Discord error ({chan.key}): {e}")
+    async with _library_sync_lock:
+        discord_pulled, discord_errors = await sync_recent_discord_months(
+            bot_client=interaction.client, lookback_months=6
+        )
+        for err in discord_errors:
+            combined_logs.append(f"❌ Discord error ({err})")
+        combined_logs.append(f"✅ Discord: Synced {discord_pulled} channel-month file(s).")
+        await progress.update(0, "🟩")
+        await progress.update(1, "🟦")
 
-    combined_logs.append(f"✅ Discord: Pulled latest messages for {discord_pulled} channels.")
-    await progress.update(0, "🟩")
-    await progress.update(1, "🟦")
+        if config.FIREFLIES_API_KEY:
+            try:
+                ff_res = await sync_fireflies()
+                combined_logs.append(
+                    f"✅ Fireflies: +{ff_res.newly_archived} archived, {ff_res.rescued_from_pending} rescued, {len(ff_res.pending_untranscribed)} pending."
+                )
+            except Exception as e:
+                logger.error(f"Fireflies sync failed: {e}")
+                combined_logs.append(f"❌ Fireflies error: {e}")
+        else:
+            combined_logs.append("ℹ️ Fireflies: Skipped (FIREFLIES_API_KEY not configured).")
 
-    if config.FIREFLIES_API_KEY:
-        try:
-            ff_res = await sync_fireflies()
-            combined_logs.append(
-                f"✅ Fireflies: +{ff_res.newly_archived} archived, {ff_res.rescued_from_pending} rescued, {len(ff_res.pending_untranscribed)} pending."
-            )
-        except Exception as e:
-            logger.error(f"Fireflies sync failed: {e}")
-            combined_logs.append(f"❌ Fireflies error: {e}")
-    else:
-        combined_logs.append("ℹ️ Fireflies: Skipped (FIREFLIES_API_KEY not configured).")
+        await progress.update(1, "🟩")
+        await progress.update(2, "🟦")
 
-    await progress.update(1, "🟩")
-    await progress.update(2, "🟦")
+        gh_updated, gh_skipped, gh_log = await sync_snapshots()
+        combined_logs.append(f"✅ GitHub Docs: Synced {gh_updated} files, skipped {gh_skipped}.")
 
-    gh_updated, gh_skipped, gh_log = await sync_snapshots()
-    combined_logs.append(f"✅ GitHub Docs: Synced {gh_updated} files, skipped {gh_skipped}.")
+        await progress.update(2, "🟩")
+        await progress.update(3, "🟦")
 
-    await progress.update(2, "🟩")
-    await progress.update(3, "🟦")
-
-    local_updated, local_skipped, local_log = await asyncio.to_thread(sync_all_sources)
-    combined_logs.append(f"✅ Library Sync: {local_updated} records updated, {local_skipped} skipped.")
+        local_updated, local_skipped, local_log = await asyncio.to_thread(sync_all_sources)
+        combined_logs.append(f"✅ Library Sync: {local_updated} records updated, {local_skipped} skipped.")
 
     await progress.update(3, "🟩")
     if progress.message:
@@ -478,7 +475,8 @@ async def handle_run_summarizer(interaction: discord.Interaction, session: MenuS
     await progress.update(0, "🟩")
     await progress.update(1, "🟦")
 
-    count = await summarize_stale_transcripts(lib, force=False)
+    async with _library_sync_lock:
+        count = await summarize_stale_transcripts(lib, force=False)
     await progress.update(1, "🟩")
     if progress.message:
         await progress.message.edit(
@@ -551,9 +549,11 @@ class ScribeMenuCog(commands.Cog):
 
     async def cog_load(self):
         self.fireflies_poll_task.start()
+        self.daily_library_sync_task.start()
 
     def cog_unload(self):
         self.fireflies_poll_task.cancel()
+        self.daily_library_sync_task.cancel()
 
     @tasks.loop(hours=12)
     async def fireflies_poll_task(self):
@@ -561,8 +561,9 @@ class ScribeMenuCog(commands.Cog):
         if not config.FIREFLIES_API_KEY:
             return
         try:
-            res = await sync_fireflies()
-            await asyncio.to_thread(sync_all_sources)
+            async with _library_sync_lock:
+                res = await sync_fireflies()
+                await asyncio.to_thread(sync_all_sources)
 
             alert_state = await alert_store.get_async("alert_state") or FirefliesAlertState()
             now = datetime.now(timezone.utc)
@@ -604,6 +605,37 @@ class ScribeMenuCog(commands.Cog):
                         await chan.send("\n".join(alert_lines))
         except Exception as e:
             logger.error(f"Periodic Fireflies sync/alert check failed: {e}")
+
+    @tasks.loop(hours=24)
+    async def daily_library_sync_task(self):
+        await self.bot.wait_until_ready()
+        if self.daily_library_sync_task.current_loop == 0:
+            await asyncio.sleep(30)
+        try:
+            async with _library_sync_lock:
+                synced_discord, discord_errs = await sync_recent_discord_months(
+                    bot_client=self.bot, lookback_months=6
+                )
+                if discord_errs:
+                    logger.warning(f"Daily Discord sync had {len(discord_errs)} error(s): {discord_errs}")
+                try:
+                    await sync_snapshots()
+                except Exception as e:
+                    logger.error(f"Daily GitHub snapshot sync failed: {e}")
+                updated, skipped, _ = await asyncio.to_thread(sync_all_sources)
+                logger.info(
+                    f"Daily library sync finished: {synced_discord} discord month(s) refreshed, "
+                    f"{updated} library entries updated, {skipped} skipped."
+                )
+                if config.GEMINI_API_KEY:
+                    try:
+                        summarized = await summarize_stale_transcripts(ContextLibrary(), force=False)
+                        if summarized:
+                            logger.info(f"Daily auto-summarizer generated {summarized} summary(ies).")
+                    except Exception as e:
+                        logger.warning(f"Daily auto-summarizer stopped: {e}")
+        except Exception as e:
+            logger.error(f"Daily library sync task failed: {e}")
 
     @app_commands.command(name="onm-scribe", description="Interactive Context Engine Dashboard & Control Panel.")
     @require_clearance("ec_admin", guild_only=True)

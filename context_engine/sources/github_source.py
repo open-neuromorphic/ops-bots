@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 import logging
-from config import GITHUB_REPOS
+import config
 from models.library import TIER_RANKS
 from pipeline.ingest.github_repo import fetch_markdown
 from pipeline.ingest.github_activity import fetch_activity
@@ -18,13 +18,19 @@ async def fetch_github_content(
     keys = keys_str.split(",") if keys_str and keys_str != "all" else None
     max_rank = TIER_RANKS.get(max_tier, TIER_RANKS["ec"])
     targets = [
-        r for r in GITHUB_REPOS
+        r for r in config.GITHUB_REPOS
         if TIER_RANKS.get(getattr(r, "audience_tier", "ec"), TIER_RANKS["ec"]) <= max_rank
     ]
     if keys:
         targets = [r for r in targets if r.key in keys]
     if not targets:
         return "", 0
+
+    if since_dt is not None:
+        aware_since = since_dt.replace(tzinfo=timezone.utc) if since_dt.tzinfo is None else since_dt.astimezone(timezone.utc)
+        days_closed = max(1, (datetime.now(timezone.utc) - aware_since).days)
+    else:
+        days_closed = 30
 
     bundle_content = []
 
@@ -34,8 +40,6 @@ async def fetch_github_content(
         repo_type = "governance" if is_gov else "technical"
 
         repo_xml = []
-        days_closed = max(1, (datetime.now(timezone.utc) - since_dt).days) if since_dt else 30
-
         repo_xml.append(f'<repository id="{repo_id}" type="{repo_type}">')
 
         if mode in ("docs", "both") and "docs" in repo_conf.modes:

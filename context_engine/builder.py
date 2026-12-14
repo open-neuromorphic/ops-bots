@@ -15,6 +15,7 @@ from models.requests import ContextBuildRequest
 from services.cache import get as cache_get, put as cache_put, is_expired
 from services.github import search_issues
 from services.entity_lookup import resolve_github_author
+from utils.time_utils import parse_since_utc
 
 
 async def _build_active_governance_map(max_tier: str = "ec") -> str:
@@ -86,8 +87,13 @@ async def build_bundle(
     lib: ContextLibrary,
     progress_cb: Callable[[int, str], Awaitable[None]] = None,
 ):
-    timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    now_utc = datetime.now(timezone.utc)
+    timestamp = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
     max_tier = args.max_tier
+
+    since_dt = parse_since_utc(args.since, now=now_utc)
+    since_date_str = since_dt.strftime("%Y-%m-%d") if since_dt else None
+    lookback_days = max(1, (now_utc - since_dt).days) if since_dt else 30
 
     doc = [f'<onm_context_bundle timestamp="{timestamp}">']
 
@@ -95,8 +101,8 @@ async def build_bundle(
     doc.append(f"  <profile>{escape_xml(args.profile)}</profile>")
     doc.append(f"  <max_tier>{escape_xml(max_tier)}</max_tier>")
     doc.append("  <parameters>")
-    doc.append(f"    <since>{escape_xml(args.since or 'None')}</since>")
-    doc.append("    <lookback_window_days>30</lookback_window_days>")
+    doc.append(f"    <since>{escape_xml(since_date_str or 'None')}</since>")
+    doc.append(f"    <lookback_window_days>{lookback_days}</lookback_window_days>")
     doc.append("  </parameters>")
 
     stats = []
@@ -107,7 +113,7 @@ async def build_bundle(
         if progress_cb: await progress_cb(step_idx, "🟦")
         keys = [args.discord] if args.discord != "all" else ["all"]
         discord_content, doc_count = fetch_discord_history(
-            lib, keys, args.since, args.profile, max_tier=max_tier
+            lib, keys, since_date_str, args.profile, max_tier=max_tier
         )
         if discord_content.strip():
             safe_content, _ = scan_and_redact(discord_content)
@@ -119,7 +125,7 @@ async def build_bundle(
     if args.transcripts:
         if progress_cb: await progress_cb(step_idx, "🟦")
         transcript_content, count = fetch_transcripts(
-            lib, tags=args.transcripts, since=args.since, profile=args.profile, max_tier=max_tier
+            lib, tags=args.transcripts, since=since_date_str, profile=args.profile, max_tier=max_tier
         )
         if transcript_content.strip():
             safe_content, _ = scan_and_redact(transcript_content)
@@ -131,7 +137,6 @@ async def build_bundle(
     if args.github:
         if progress_cb: await progress_cb(step_idx, "🟦")
         gh_mode = args.github_mode
-        since_dt = datetime.strptime(args.since, "%Y-%m-%d") if args.since else None
         gh_content, count = await fetch_github_content(
             args.github, mode=gh_mode, since_dt=since_dt, max_tier=max_tier
         )

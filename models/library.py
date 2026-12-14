@@ -25,6 +25,7 @@ class LibraryEntry(BaseModel):
     content_hash: Optional[str] = None
     token_count: Optional[int] = None
     summary_path: Optional[str] = None
+    summary_source_hash: Optional[str] = None
     summary_date: Optional[str] = None
     summary_model: Optional[str] = None
     audience_tier: AudienceTier = "ec"

@@ -18,6 +18,7 @@ from utils.checks import (
     resolve_member,
 )
 from utils.discord_utils import send_report, report_error, ProgressIndicator
+from utils.time_utils import parse_since_utc
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +75,12 @@ class ContextEngineCog(commands.GroupCog, group_name="onm-context", group_descri
                     f"❌ Unauthorized: Your role is capped at `{caller_max_tier}` (cannot build `{effective_tier}` bundles).",
                     ephemeral=True,
                 )
+
+            if since:
+                try:
+                    parse_since_utc(since)
+                except ValueError as ve:
+                    return await interaction.response.send_message(f"❌ {ve}", ephemeral=True)
 
             req = ContextBuildRequest(profile=profile, since=since, max_tier=effective_tier)
             self.bot.loop.create_task(self._background_build(interaction, req, deliver))

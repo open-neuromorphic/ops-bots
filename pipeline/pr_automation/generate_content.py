@@ -1,7 +1,7 @@
-import json
 import logging
 import base64
-import os
+import posixpath
+from pathlib import PurePosixPath
 from pydantic import BaseModel, Field
 from datetime import datetime, timezone
 from services.llm import route_with_retry, TaskType
@@ -15,12 +15,14 @@ from services.cache import put as cache_put
 
 logger = logging.getLogger(__name__)
 
+
 class ImageDecision(BaseModel):
     candidate_id: str
     role: str
     confidence: str
     reasoning: str
     target_path: str | None = None
+
 
 class PRDraftResponse(BaseModel):
     target_path: str = Field(
@@ -32,6 +34,7 @@ class PRDraftResponse(BaseModel):
     markdown_content: str = Field(
         description="The FULL raw markdown content for the file, including the YAML frontmatter block.")
 
+
 class ImageAsset(BaseModel):
     target_path: str
     cache_key: str
@@ -39,6 +42,7 @@ class ImageAsset(BaseModel):
     role: str
     content_type: str
     size_bytes: int
+
 
 class ContentDraft(BaseModel):
     issue_ref: str
@@ -53,6 +57,17 @@ class ContentDraft(BaseModel):
     image_warnings: list[str] = []
     discovered_candidates: list[ImageCandidate] = []
     author_discord_handle: str = "Unknown"
+
+
+def _validate_safe_rel_path(raw_path: str, label: str = "target_path") -> str:
+    cleaned = (raw_path or "").strip().replace("\\", "/")
+    if not cleaned or cleaned.startswith("/") or ".." in PurePosixPath(cleaned).parts:
+        raise ValueError(f"Security Alert: LLM attempted path traversal in {label}: {raw_path}")
+    normed = posixpath.normpath(cleaned)
+    if normed in ("", ".") or normed.startswith("../") or normed.startswith("/"):
+        raise ValueError(f"Security Alert: LLM attempted path traversal in {label}: {raw_path}")
+    return normed
+
 
 async def generate_draft(issue: IssueContext) -> ContentDraft:
     raw_image_candidates = extract_image_candidates(issue)
@@ -94,10 +109,7 @@ async def generate_draft(issue: IssueContext) -> ContentDraft:
 
     try:
         draft_response = PRDraftResponse.model_validate_json(response.content)
-
-        clean_path = os.path.normpath(draft_response.target_path.lstrip("/"))
-        if ".." in clean_path or clean_path.startswith("/") or "\\" in clean_path:
-            raise ValueError(f"Security Alert: LLM attempted path traversal: {clean_path}")
+        clean_path = _validate_safe_rel_path(draft_response.target_path, label="target_path")
 
         if not clean_path.startswith("content/"):
             draft_response.target_path = f"content/{clean_path}"
@@ -137,18 +149,37 @@ async def generate_draft(issue: IssueContext) -> ContentDraft:
             image_warnings.append(
                 f"Image {decision.candidate_id} was marked unclear/low confidence by vision model. Requires human review.")
 
+    bundle_dir = posixpath.dirname(draft_response.target_path)
+    ext_map = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif"}
     candidate_dict = {c.candidate_id: c for c in valid_candidates}
+
     for decision in filtered_candidates:
         candidate = candidate_dict.get(decision.candidate_id)
         if not candidate or candidate.candidate_id not in prefetched_images:
             continue
 
         img_bytes, content_type = prefetched_images[candidate.candidate_id]
+        ext = ext_map.get(content_type, "png")
+        default_filename = f"logo.{ext}" if decision.role == "logo_primary" else f"logo-dark.{ext}"
+
+        if decision.target_path:
+            norm_img = _validate_safe_rel_path(decision.target_path, label=f"image_decisions[{decision.candidate_id}].target_path")
+            if not norm_img.startswith(f"{bundle_dir}/"):
+                safe_name = PurePosixPath(norm_img).name or default_filename
+                safe_img_path = f"{bundle_dir}/{safe_name}"
+                image_warnings.append(
+                    f"Clamped `{decision.candidate_id}` image path `{decision.target_path}` into bundle `{safe_img_path}`."
+                )
+            else:
+                safe_img_path = norm_img
+        else:
+            safe_img_path = f"{bundle_dir}/{default_filename}"
+
         cache_key = f"{decision.candidate_id}_{ts}.bin"
         cache_put(f"{draft_id}_{cache_key}", img_bytes, subdir="pr_drafts")
 
         image_assets.append(ImageAsset(
-            target_path=decision.target_path or f"content/{decision.candidate_id}.png",
+            target_path=safe_img_path,
             cache_key=cache_key,
             source_url=candidate.url, role=decision.role, content_type=content_type, size_bytes=len(img_bytes)
         ))

@@ -7,7 +7,7 @@ from pydantic import BaseModel, Field
 import config
 from models.meta import load_entity_glossary, EntityEntry
 from services.llm import route_with_retry, LLMRequest, TaskType
-from services.cache import is_stale, hash_of
+from services.cache import is_summary_stale, hash_of
 from context_engine.library_index import ContextLibrary
 from utils.template import render_template
 
@@ -78,7 +78,7 @@ async def summarize_stale_transcripts(
             if not source_p.exists():
                 continue
 
-            if not force and not is_stale(entry, source_p) and entry.summary_path and Path(entry.summary_path).exists():
+            if not force and not is_summary_stale(entry, source_p):
                 continue
 
             logger.info(f"Summarizing: {entry.title} ({entry.date})")
@@ -141,12 +141,14 @@ async def summarize_stale_transcripts(
             summary_p = summaries_dir / summary_filename
             summary_p.write_text(final_content, encoding="utf-8")
 
+            source_hash = hash_of(source_p)
             lib.add_or_update(
                 entry.id,
                 summary_path=str(summary_p),
+                summary_source_hash=source_hash,
                 summary_date=now_iso,
                 summary_model=model_used,
-                content_hash=hash_of(source_p),
+                content_hash=source_hash,
             )
             summarized_count += 1
 

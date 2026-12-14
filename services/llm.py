@@ -290,7 +290,6 @@ async def _call_gemini_with_fallback(request: LLMRequest) -> LLMResponse:
             if e.status not in _RETRYABLE_STATUSES:
                 raise e
 
-            # On 503 capacity rejection at XHIGH, try HIGH once on the same model before leaving it
             if e.status == 503 and resolve_thinking_level(model, request.thinking_level, request.task_type) == "XHIGH":
                 try:
                     logger.warning(f"Gemini '{model}' returned 503 at XHIGH; stepping down to HIGH...")
@@ -365,7 +364,7 @@ async def _call_llama(request: LLMRequest, endpoint: str) -> LLMResponse:
 async def route(request: LLMRequest) -> LLMResponse:
     local_endpoint = config.LLAMA_CPP_ENDPOINT or "http://127.0.0.1:8080"
 
-    if request.multimodal_data and config.GEMINI_API_KEY:
+    if config.GEMINI_API_KEY and (request.multimodal_data or request.task_type == TaskType.STRONG.value):
         return await _call_gemini_with_fallback(request)
 
     try:

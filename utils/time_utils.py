@@ -1,5 +1,6 @@
+import re
 import pytz
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 COMMON_TIMEZONES = {
     'PST': 'America/Los_Angeles',
@@ -20,6 +21,45 @@ COMMON_TIMEZONES = {
     'AEST': 'Australia/Sydney',
     'AEDT': 'Australia/Sydney'
 }
+
+_RELATIVE_SINCE_RE = re.compile(r"^(\d+)\s*([dhw])$", re.IGNORECASE)
+
+
+def parse_since_utc(since: str | None, now: datetime | None = None) -> datetime | None:
+    """Parses a relative lookback (e.g. '30d', '2w', '24h') or YYYY-MM-DD into a UTC-aware datetime."""
+    if not since or not since.strip():
+        return None
+
+    raw = since.strip()
+    ref = now.astimezone(timezone.utc) if now else datetime.now(timezone.utc)
+
+    rel_match = _RELATIVE_SINCE_RE.match(raw)
+    if rel_match:
+        amount = int(rel_match.group(1))
+        unit = rel_match.group(2).lower()
+        if amount <= 0:
+            raise ValueError(f"Lookback duration must be positive: `{raw}`.")
+        if unit == "h":
+            return ref - timedelta(hours=amount)
+        if unit == "d":
+            return ref - timedelta(days=amount)
+        if unit == "w":
+            return ref - timedelta(weeks=amount)
+
+    for fmt in ("%Y-%m-%d", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            dt = datetime.strptime(raw, fmt)
+            return dt.replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+
+    try:
+        iso_dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        return iso_dt.replace(tzinfo=timezone.utc) if iso_dt.tzinfo is None else iso_dt.astimezone(timezone.utc)
+    except ValueError:
+        pass
+
+    raise ValueError(f"Invalid `since` value `{raw}`. Use e.g. `30d`, `2w`, or `YYYY-MM-DD`.")
 
 
 def parse_event_datetime(date_str: str, time_str: str, tz_str: str) -> datetime:
@@ -50,7 +90,4 @@ def parse_event_datetime(date_str: str, time_str: str, tz_str: str) -> datetime:
             f"Invalid time format: `{time_str}`. Please use HH:MM (e.g., 14:00) or 12-hour (e.g., 2:00 PM).")
 
     naive_dt = datetime.combine(dt_date, dt_time)
-
-    # Use localize to correctly handle DST transitions
-    aware_dt = tz.localize(naive_dt)
-    return aware_dt
+    return tz.localize(naive_dt)

@@ -11,6 +11,7 @@ bot_config.json
 logs/
 *.log
 *.pid
+tool/
 
 # ------------------------------------
 # 3. Caches, Artifacts & Temp Files

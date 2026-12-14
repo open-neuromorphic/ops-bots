@@ -41,6 +41,27 @@ def test_resolve_thinking_level_clamps_safely_per_model(monkeypatch):
     assert llm.resolve_thinking_level("gemini-3.5-flash-lite", "xhigh", "strong") == "HIGH"
 
 
+def test_strong_task_routes_directly_to_gemini_even_when_llama_is_up(monkeypatch):
+    llm.clear_model_cooldowns()
+    monkeypatch.setattr(config, "GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(config, "LLM_STRONG_MODEL", "gemini-4-hydrogen")
+
+    llama_mock = AsyncMock(return_value=llm.LLMResponse(content="local", model_used="llama.cpp (local)"))
+    gemini_mock = AsyncMock(return_value=llm.LLMResponse(content="cloud", model_used="gemini (gemini-4-hydrogen, thinking=xhigh)"))
+
+    with patch("services.llm._call_llama", llama_mock), \
+         patch("services.llm._call_gemini_with_fallback", gemini_mock):
+        strong_resp = asyncio.run(llm.route(LLMRequest(task_type="strong", prompt="Summarize")))
+        assert strong_resp.content == "cloud"
+        llama_mock.assert_not_awaited()
+        gemini_mock.assert_awaited_once()
+
+        fast_resp = asyncio.run(llm.route(LLMRequest(task_type="fast", prompt="Format")))
+        assert fast_resp.content == "local"
+        llama_mock.assert_awaited_once()
+    llm.clear_model_cooldowns()
+
+
 def test_gemini_fallback_from_hydrogen_quota_to_38_flash_and_ignores_thought_parts(monkeypatch):
     llm.clear_model_cooldowns()
     monkeypatch.setattr(config, "GEMINI_API_KEY", "test-key")
