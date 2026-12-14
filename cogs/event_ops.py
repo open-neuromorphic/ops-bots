@@ -3,6 +3,7 @@ from discord.ext import commands
 from discord import app_commands
 from datetime import timedelta
 import asyncio
+import re
 import logging
 
 from utils.checks import require_clearance
@@ -66,6 +67,8 @@ class EventOpsCog(commands.Cog):
 
             stream_url = f"https://www.youtube.com/watch?v={clean_yt_id}" if clean_yt_id else "https://www.youtube.com/@openneuromorphic"
             event_desc = description or title
+            if speaker_name:
+                event_desc = f"Speaker: {speaker_name}\n\n{event_desc}"
 
             gcal_event = await asyncio.to_thread(
                 create_calendar_event,
@@ -87,6 +90,11 @@ class EventOpsCog(commands.Cog):
                 privacy_level=discord.PrivacyLevel.guild_only
             )
 
+            speaker_yaml = ""
+            if speaker_name:
+                slug = re.sub(r"[^a-z0-9]+", "-", speaker_name.lower()).strip("-")
+                speaker_yaml = f"author: [\"{slug}\"]\n"
+
             msg = (
                 f"✅ **Event Operations Setup Complete!**\n\n"
                 f"📅 **Google Calendar (View):** <{gcal_link}>\n"
@@ -100,6 +108,7 @@ class EventOpsCog(commands.Cog):
                 f"upcoming: true\n"
                 f"video: \"{clean_yt_id}\"\n"
                 f"discord_event_url: \"{discord_event.url}\"\n"
+                f"{speaker_yaml}"
                 f"```\n\n"
                 f"⚠️ **RSVP / Invite Link Limitation:**\n"
                 f"The Google API *cannot* automatically generate the 'Invite via Link' (Yes/No/Maybe) URL.\n"
@@ -108,7 +117,7 @@ class EventOpsCog(commands.Cog):
                 f"official_gcal: \"https://calendar.app.google/...\"\n"
                 f"```\n\n"
                 f"📌 **Pipeline Status & TODOs:**\n"
-                f"- [ ] Map speaker/host/production support in the frontmatter arrays.\n"
+                f"- [ ] Verify speaker/host/production slugs in the frontmatter arrays.\n"
                 f"- [ ] Commit and push the `index.md` file to the website repository.\n"
             )
 

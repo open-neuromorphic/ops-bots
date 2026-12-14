@@ -83,15 +83,23 @@ async def fetch_pr_diff(diff_url: str) -> str:
         return f"[Could not fetch diff content: {e}]"
 
 
-async def get_recent_commits(owner: str, repo: str, since_iso: str) -> list[dict]:
+async def get_recent_commits(owner: str, repo: str, since_iso: str, max_pages: int = 5) -> list[dict]:
     url = f"https://api.github.com/repos/{owner}/{repo}/commits"
     headers = _get_headers()
-    params = {"since": since_iso, "per_page": 100}
     session = await get_session()
-    async with session.get(url, headers=headers, params=params) as resp:
-        if resp.status == 200:
-            return await resp.json()
-        return []
+    commits: list[dict] = []
+    for page in range(1, max_pages + 1):
+        params = {"since": since_iso, "per_page": 100, "page": page}
+        async with session.get(url, headers=headers, params=params) as resp:
+            if resp.status != 200:
+                break
+            batch = await resp.json()
+            if not batch:
+                break
+            commits.extend(batch)
+            if len(batch) < 100:
+                break
+    return commits
 
 
 async def get_issue(owner: str, repo: str, number: int) -> GitHubIssue:
@@ -268,11 +276,21 @@ async def update_pr(owner: str, repo: str, pr_number: int, title: str, body: str
 
 
 async def get_repo_labels(owner: str, repo: str) -> list[dict]:
-    """Fetches the complete schema/list of labels defined in a GitHub repository."""
+    """Fetches all labels defined in a GitHub repository."""
     url = f"https://api.github.com/repos/{owner}/{repo}/labels"
     headers = _get_headers()
     session = await get_session()
-    async with session.get(url, headers=headers, params={"per_page": 100}) as resp:
-        if resp.status == 200:
-            return await resp.json()
-        return []
+    labels: list[dict] = []
+    page = 1
+    while True:
+        async with session.get(url, headers=headers, params={"per_page": 100, "page": page}) as resp:
+            if resp.status != 200:
+                break
+            batch = await resp.json()
+            if not batch:
+                break
+            labels.extend(batch)
+            if len(batch) < 100:
+                break
+            page += 1
+    return labels

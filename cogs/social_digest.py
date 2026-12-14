@@ -11,6 +11,7 @@ from pipeline.reporting.social_metrics import score_activity, build_social_diges
 
 logger = logging.getLogger(__name__)
 
+
 class SocialDigestCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
@@ -53,12 +54,11 @@ class SocialDigestCog(commands.Cog):
                     async for message in channel.history(limit=None, after=scan_after_date, oldest_first=False):
                         if message.author.bot or not message.clean_content.strip(): continue
                         msg_len = len(message.clean_content)
-                        reply_context_str = await self._fetch_reply_context(message) if include_reply_context else None
                         user_message_data[message.author.id]['count'] += 1
                         user_message_data[message.author.id]['total_length'] += msg_len
                         user_message_data[message.author.id]['messages'].append({
                             'content': message.clean_content, 'length': msg_len, 'channel': f"#{channel.name}",
-                            'timestamp': message.created_at, 'reply_to': reply_context_str
+                            'timestamp': message.created_at, 'reply_to': None, '_raw_message': message,
                         })
                 except discord.Forbidden:
                     continue
@@ -69,6 +69,14 @@ class SocialDigestCog(commands.Cog):
                 return await send_report(interaction, f"📊 No non-empty messages found in the last {days_lookback} days.", None, post_in_channel)
 
             top_user_ids = score_activity(user_message_data, min_effective_ratio, target_avg_length, length_impact_factor, num_users)
+
+            if include_reply_context:
+                for uid, _ in top_user_ids:
+                    msgs = sorted(user_message_data[uid]['messages'], key=lambda m: m['timestamp'])[:max_messages_per_user]
+                    for msg_data in msgs:
+                        raw_msg = msg_data.pop('_raw_message', None)
+                        if raw_msg is not None:
+                            msg_data['reply_to'] = await self._fetch_reply_context(raw_msg)
 
             names_dict = {}
             for uid, _ in top_user_ids:
@@ -85,6 +93,7 @@ class SocialDigestCog(commands.Cog):
             await send_report(interaction, f"📊 Here is the scored activity digest for **{guild.name}**:", digest_file, post_in_channel)
         except Exception as e:
             await report_error(interaction, e, "Error generating activity digest")
+
 
 async def setup(bot: commands.Bot):
     await bot.add_cog(SocialDigestCog(bot))

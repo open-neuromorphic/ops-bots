@@ -11,6 +11,7 @@ from context_engine.library_index import ContextLibrary
 from pipeline.ingest.github_repo import fetch_markdown
 from pipeline.ingest.github_activity import fetch_activity
 from services.cache import is_stale, hash_of
+from services.http import close_session
 
 
 async def sync_snapshots() -> tuple[int, int, str]:
@@ -31,8 +32,6 @@ async def sync_snapshots() -> tuple[int, int, str]:
 
     active_doc_ids: dict[str, set[str]] = {}
     succeeded_doc_keys: set[str] = set()
-    active_act_ids: set[str] = set()
-    succeeded_act_keys: set[str] = set()
 
     with lib.batch():
         for repo_conf in docs_repos:
@@ -82,8 +81,6 @@ async def sync_snapshots() -> tuple[int, int, str]:
                     source_p = repo_cache_dir / rel_path
 
                     source_p.write_text(bundle.formatted_markdown, encoding="utf-8")
-                    active_act_ids.add(entry_id)
-                    succeeded_act_keys.add(repo_conf.key)
 
                     existing_entry = lib.get(entry_id)
                     if existing_entry and not is_stale(existing_entry, source_p) and existing_entry.audience_tier == repo_conf.audience_tier:
@@ -135,8 +132,15 @@ async def sync_snapshots() -> tuple[int, int, str]:
     return updated_count, skipped_count, "\n".join(logs)
 
 
+async def _run_cli() -> None:
+    try:
+        await sync_snapshots()
+    finally:
+        await close_session()
+
+
 def main():
-    asyncio.run(sync_snapshots())
+    asyncio.run(_run_cli())
 
 
 if __name__ == "__main__":

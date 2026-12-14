@@ -16,7 +16,9 @@ def create_calendar_event(
     location: Optional[str] = None
 ) -> Dict[str, Any]:
     """Creates an event on Google Calendar and returns the created event metadata."""
-    creds = google_api_utils.get_credentials(config.CALENDAR_TOKEN_FILE, config.CALENDAR_SCOPES)
+    creds = google_api_utils.get_credentials(
+        config.CALENDAR_TOKEN_FILE, config.CALENDAR_SCOPES, allow_interactive=False
+    )
     if not creds or not creds.valid:
         raise RuntimeError("Google Calendar credentials missing or invalid. Please run 'python interactive_setup.py' option 1.")
 
@@ -25,12 +27,8 @@ def create_calendar_event(
     event_body = {
         "summary": title,
         "description": description,
-        "start": {
-            "dateTime": start_time_iso,
-        },
-        "end": {
-            "dateTime": end_time_iso,
-        },
+        "start": {"dateTime": start_time_iso},
+        "end": {"dateTime": end_time_iso},
     }
     if location:
         event_body["location"] = location

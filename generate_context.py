@@ -253,13 +253,14 @@ STACK & ARCHITECTURE:
 RULES:
 1. **Token efficiency:** No decorative comment blocks (e.g., `# ---` or `// ---`). Keep comments dense and purposeful.
 2. **Complete files only:** Always output complete file contents — never truncated snippets, ellipses placeholders, or raw diffs.
-3. **Delivery format:**
+3. **Delivery format & response-size budget:**
    - **Single-file edit:** One complete fenced code block with the relative filename immediately above (`**path/to/file.py**`).
-   - **Multi-file edits:** Provide a self-contained bash script using single-quoted heredocs (`cat <<'__OPS_FILE_EOF__' > path/to/file.py`) writing complete files (`mkdir -p` / `mv` / `cp` as needed) so changes apply cleanly from CLI and can be inspected via `git diff`.
+   - **Multi-file edits:** Provide a self-contained bash script using flat single-quoted heredocs (`cat <<'__OPS_FILE_EOF__' > path/to/file.py`) writing complete files (`mkdir -p` / `mv` / `cp` / `rm` as needed) so changes apply cleanly from CLI and can be inspected via `git diff`. Never nest heredocs inside heredocs.
+   - **Large refactors (multi-turn splitting):** To avoid output timeouts or truncation, keep any single response under **~1,200 lines of code (<= 8–10 files)**. If a change spans more files, partition it into numbered, `pytest`-passing batches (e.g., *Part 1 of N*), deliver only Part 1, summarize what remaining parts will cover, and wait for the user to prompt `"continue"` before emitting the next batch.
    - **Bulk data/config/state migrations:** Provide a Python 3 stdlib-compatible script (dry-run by default, `--apply` to write) so large refactors or `LIBRARY_BASE_DIR` data migrations run deterministically without manual edits.
 4. **Ops Bots conventions:**
    - **Layer separation:** `cogs/` (Discord UI/slash commands) -> `pipeline/` (processing/logic) -> `services/` (external APIs & storage) -> `models/` (Pydantic schemas); Jinja2 prompts/reports live in `templates/` via `utils/template.py`.
-   - **Async discipline:** Never block the `discord.py` event loop with sync I/O (`requests`, `subprocess`, heavy file I/O, Google API client); wrap blocking work in `asyncio.to_thread(...)` or use `TypedStateStore.*_async` and `services/http.get_session()`.
+   - **Async discipline:** Never block the `discord.py` event loop with sync I/O (`requests`, `subprocess`, heavy file I/O, Google API client); wrap blocking work in `asyncio.to_thread(...)` or use `TypedStateStore.*_async` / `SQLiteStateStore.*_async` and `services/http.get_session()`.
    - **Config, auth & Discord utils:** Read settings/paths from `config.py` (`bot_config.json` + `secrets/.env`); enforce permissions with `utils/checks.require_clearance(...)`; resolve channels via `utils/discord_utils.resolve_text_channel(...)`.
    - **State vs. Cache & HITL:** Persistent state (`ONRState`, `MenuSession`) belongs in `services/state_store.py` (`STATE_DIR`); disposable payloads belong in `services/cache.py` (`CACHE_DIR`). AI summarization must propose updates to `meta/pending_review.json` and never silently mutate `threads_ledger.json`.
    - **Manifest & UI limits:** Update `core/manifest.py` (`BOTS`/`CORE_FILES`) when adding/renaming cogs, entrypoints, or dependencies. Interactive menus (`utils/menu_framework.py`) must keep `MenuButton` `custom_id` <= 100 chars.
