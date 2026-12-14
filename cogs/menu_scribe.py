@@ -11,7 +11,7 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 
 import config
-from models.fireflies import FirefliesAlertState, FirefliesPendingRegistry
+from models.fireflies import FirefliesAlertState, FirefliesOverride, FirefliesPendingRegistry
 from models.meta import ThreadEntry, ThreadHistoryNote, load_threads_ledger
 from models.requests import ContextBuildRequest
 from utils.checks import require_clearance
@@ -23,6 +23,7 @@ from utils.menu_framework import (
 from context_engine.library_index import ContextLibrary
 from context_engine.builder import build_bundle
 from services.cache import is_summary_stale
+from services.entity_lookup import get_unmapped_entities
 from ops.sync_sources import sync_all_sources
 from ops.sync_snapshot_docs import sync_snapshots
 from pipeline.ingest.discord_history import sync_recent_discord_months
@@ -34,6 +35,8 @@ from pipeline.ingest.fireflies import (
     prune_recordings,
     sync_fireflies,
 )
+from pipeline.summarize.guide import build_guide_context
+from pipeline.summarize.monthly_digest import run_monthly_digest
 from pipeline.summarize.transcript import summarize_stale_transcripts
 
 logger = logging.getLogger(__name__)
@@ -56,12 +59,35 @@ def _prune_expired_ui_sessions(max_age_days: int = 7) -> int:
     return pruned
 
 
+def _save_fireflies_override(rec_id: str, override: FirefliesOverride) -> None:
+    meta_dir = Path(config.META_DIR)
+    meta_dir.mkdir(parents=True, exist_ok=True)
+    ov_path = meta_dir / "fireflies_overrides.json"
+    raw = {}
+    if ov_path.exists():
+        try:
+            raw = json.loads(ov_path.read_text(encoding="utf-8"))
+        except Exception:
+            raw = {}
+    raw[rec_id] = override.model_dump(exclude_none=True)
+    ov_path.write_text(json.dumps(raw, indent=2), encoding="utf-8")
+
+
+def _get_unclassified_fireflies(lib: ContextLibrary, skipped_ids: list[str] | None = None):
+    skipped = set(skipped_ids or [])
+    return [
+        e for e in lib.query(source_type="meeting_transcript")
+        if e.tagged_by == "fireflies:auto_default_ec" and not e.excluded and e.id not in skipped
+    ]
+
+
 def load_queue() -> list[dict]:
     queue_path = Path(config.META_DIR) / "pending_review.json"
     if not queue_path.exists():
         return []
     try:
-        return json.loads(queue_path.read_text(encoding="utf-8"))
+        raw = queue_path.read_text(encoding="utf-8").strip()
+        return json.loads(raw) if raw else []
     except Exception:
         return []
 
@@ -82,7 +108,7 @@ async def handle_main_screen(interaction: discord.Interaction, session: MenuSess
     session.current_screen = "MAIN"
     await session_store.put_async(session.session_id, session)
 
-    queue = load_queue()
+    queue = await asyncio.to_thread(load_queue)
     queue_count = len(queue)
     queue_label = f"⚖️ Review Queue ({queue_count})" if queue_count > 0 else "⚖️ Review Queue"
 
@@ -139,10 +165,7 @@ async def handle_nav_fireflies(interaction: discord.Interaction, session: MenuSe
     pending_items = sorted(pending_reg.items.values(), key=lambda x: x.date, reverse=True)
 
     lib = ContextLibrary()
-    unclassified = [
-        e for e in lib.query(source_type="meeting_transcript")
-        if e.tagged_by == "fireflies:auto_default_ec" and not e.excluded
-    ]
+    unclassified = _get_unclassified_fireflies(lib)
 
     content = "🎙️ **Fireflies Transcript & Quota Manager**\n\n"
     if quota:
@@ -181,8 +204,95 @@ async def handle_nav_fireflies(interaction: discord.Interaction, session: MenuSe
         ButtonSpec(label="🧹 Prune Oldest 5", action="ff_prune_preview", payload="5", style=discord.ButtonStyle.danger, row=1, disabled=api_disabled),
         ButtonSpec(label="🧹 Prune Oldest 10", action="ff_prune_preview", payload="10", style=discord.ButtonStyle.danger, row=1, disabled=api_disabled),
     ]
+    if unclassified:
+        buttons.append(
+            ButtonSpec(label=f"🏷️ Classify Unclassified ({len(unclassified)})", action="nav_ff_classify", style=discord.ButtonStyle.success, row=2)
+        )
     spec = ScreenSpec(content=content, buttons=buttons)
     await update_menu_message(interaction, spec, render_screen(session, spec))
+
+
+async def handle_nav_ff_classify(interaction: discord.Interaction, session: MenuSession, payload: str = None):
+    if not interaction.response.is_done():
+        await interaction.response.defer(ephemeral=True)
+
+    session.current_screen = "FIREFLIES_CLASSIFY"
+    lib = ContextLibrary()
+    skipped = session.data_context.get("ff_skipped", [])
+    unclassified = _get_unclassified_fireflies(lib, skipped)
+
+    if not unclassified:
+        session.data_context.pop("ff_skipped", None)
+        await session_store.put_async(session.session_id, session)
+        spec = ScreenSpec(
+            content="🏷️ **Fireflies Classification Triage**\n\n🎉 *No unclassified Fireflies transcripts remaining!*",
+            buttons=[ButtonSpec(label="◀ Back", action="nav_fireflies", style=discord.ButtonStyle.secondary, row=0)],
+        )
+        return await update_menu_message(interaction, spec, render_screen(session, spec))
+
+    entry = unclassified[0]
+    rec_id = entry.external_id or entry.id.replace("fireflies:", "")
+    session.data_context["ff_classify_id"] = entry.id
+    session.data_context["ff_classify_rec_id"] = rec_id
+    await session_store.put_async(session.session_id, session)
+
+    excerpt = ""
+    if entry.source_path and Path(entry.source_path).exists():
+        raw_text = await asyncio.to_thread(Path(entry.source_path).read_text, encoding="utf-8", errors="ignore")
+        excerpt = raw_text[:450].strip()
+
+    content = (
+        f"🏷️ **Fireflies Classification Triage** ({len(unclassified)} remaining)\n\n"
+        f"**Title:** {entry.title}\n"
+        f"**Date:** `{entry.date}` | **ID:** `{rec_id}`\n"
+    )
+    if excerpt:
+        content += f"\n**Preview:**\n```text\n{excerpt}\n```"
+
+    buttons = [
+        ButtonSpec(label="◀ Back", action="nav_fireflies", style=discord.ButtonStyle.secondary, row=0),
+        ButtonSpec(label="⏭️ Skip", action="ff_classify_skip", style=discord.ButtonStyle.secondary, row=0),
+        ButtonSpec(label="🧪 ONR (onr_dev)", action="ff_set_tier", payload="onr_dev", style=discord.ButtonStyle.primary, row=1),
+        ButtonSpec(label="🤝 Volunteer", action="ff_set_tier", payload="volunteer", style=discord.ButtonStyle.success, row=1),
+        ButtonSpec(label="🔒 Confirm EC", action="ff_set_tier", payload="ec", style=discord.ButtonStyle.secondary, row=1),
+        ButtonSpec(label="🚫 Exclude", action="ff_set_tier", payload="exclude", style=discord.ButtonStyle.danger, row=1),
+    ]
+    spec = ScreenSpec(content=content, buttons=buttons)
+    await update_menu_message(interaction, spec, render_screen(session, spec))
+
+
+async def handle_ff_classify_skip(interaction: discord.Interaction, session: MenuSession, payload: str = None):
+    entry_id = session.data_context.get("ff_classify_id")
+    if entry_id:
+        skipped = session.data_context.setdefault("ff_skipped", [])
+        if entry_id not in skipped:
+            skipped.append(entry_id)
+    await handle_nav_ff_classify(interaction, session)
+
+
+async def handle_ff_set_tier(interaction: discord.Interaction, session: MenuSession, payload: str = None):
+    if not interaction.response.is_done():
+        await interaction.response.defer(ephemeral=True)
+
+    entry_id = session.data_context.get("ff_classify_id")
+    rec_id = session.data_context.get("ff_classify_rec_id")
+    if not entry_id or not rec_id or not payload:
+        return await handle_nav_ff_classify(interaction, session)
+
+    override_map = {
+        "onr_dev": FirefliesOverride(source_type="meeting_transcript", category_tag="onr-meeting", audience_tier="onr_dev"),
+        "volunteer": FirefliesOverride(source_type="meeting_transcript", category_tag="volunteer-meeting", audience_tier="volunteer"),
+        "ec": FirefliesOverride(source_type="ec_transcript", category_tag="ec-meeting", audience_tier="ec"),
+        "exclude": FirefliesOverride(excluded=True),
+    }
+    ov = override_map.get(payload)
+    if ov:
+        async with _library_sync_lock:
+            await asyncio.to_thread(_save_fireflies_override, rec_id, ov)
+            await asyncio.to_thread(sync_all_sources)
+        session.data_context["ff_log"] = f"Classified {rec_id} -> {payload}"
+
+    await handle_nav_ff_classify(interaction, session)
 
 
 async def handle_ff_sync(interaction: discord.Interaction, session: MenuSession, payload: str = None):
@@ -284,10 +394,13 @@ async def handle_nav_bundles(interaction: discord.Interaction, session: MenuSess
     total_entries = len(entries)
     unsummarized, stale = 0, 0
     discord_dates = []
+    digest_dates = []
 
     for e in entries:
         if e.source_type == "discord_history":
             discord_dates.append(e.date)
+        elif e.source_type == "event_digest":
+            digest_dates.append(e.date[:7])
         if e.source_type in ["meeting_transcript", "ec_transcript", "discord_history"] and not e.excluded:
             source_p = Path(e.source_path) if e.source_path else None
             if source_p and source_p.exists():
@@ -297,15 +410,30 @@ async def handle_nav_bundles(interaction: discord.Interaction, session: MenuSess
                     stale += 1
 
     latest_discord_date = max(discord_dates) if discord_dates else "None"
+    latest_digest_month = max(digest_dates) if digest_dates else "None"
+    guide_p = Path(config.META_DIR) / "guide_context.md"
+    guide_updated = (
+        datetime.fromtimestamp(guide_p.stat().st_mtime, tz=timezone.utc).strftime("%Y-%m-%d")
+        if guide_p.exists()
+        else "Missing"
+    )
 
     content = "📥 **Bundles & Summaries**\n\n"
     content += f"**Total Library Entries:** `{total_entries}`\n"
     content += f"**Latest Discord Record:** `{latest_discord_date}`\n"
     content += f"**Unsummarized Documents:** `{unsummarized}`\n"
-    content += f"**Stale Summaries:** `{stale}`\n\n"
+    content += f"**Stale Summaries:** `{stale}`\n"
+    content += f"**Context Guide Updated:** `{guide_updated}`\n"
+    content += f"**Latest Event Digest:** `{latest_digest_month}`\n"
+
+    bundle_log = session.data_context.get("bundle_log")
+    if bundle_log:
+        content += f"\n**Last Action:** {bundle_log}\n"
 
     buttons = [
         ButtonSpec(label="◀ Back", action="nav_main", style=discord.ButtonStyle.secondary, row=0),
+        ButtonSpec(label="🧠 Rebuild Guide", action="run_build_guide", style=discord.ButtonStyle.secondary, row=0),
+        ButtonSpec(label="📜 Run EC Digest", action="run_monthly_digest", style=discord.ButtonStyle.secondary, row=0),
         ButtonSpec(label="Compact Bundle", action="req_bundle", payload="compact", style=discord.ButtonStyle.success, row=1),
         ButtonSpec(label="Hybrid Bundle", action="req_bundle", payload="hybrid", style=discord.ButtonStyle.success, row=1),
         ButtonSpec(label="Full Bundle", action="req_bundle", payload="full", style=discord.ButtonStyle.success, row=1),
@@ -315,6 +443,72 @@ async def handle_nav_bundles(interaction: discord.Interaction, session: MenuSess
     await update_menu_message(interaction, spec, render_screen(session, spec))
 
 
+async def handle_run_build_guide(interaction: discord.Interaction, session: MenuSession, payload: str = None):
+    if not interaction.response.is_done():
+        await interaction.response.defer(ephemeral=True)
+
+    steps = ["Load Glossary, Ledger & Recent Transcripts", "Generate guide_context.md"]
+    progress = ProgressIndicator(interaction, steps, "Rebuild Context Guide", use_followup=True)
+    await progress.update(0, "🟩")
+    await progress.update(1, "🟦")
+
+    try:
+        path = await build_guide_context(ContextLibrary())
+        await progress.update(1, "🟩")
+        session.data_context["bundle_log"] = f"✅ Rebuilt `{path.name}`."
+        if progress.message:
+            await progress.message.edit(content=f"✅ Context guide updated at `{path}`.")
+    except Exception as e:
+        session.data_context["bundle_log"] = f"❌ Guide rebuild failed: {e}"
+        if progress.message:
+            try:
+                await progress.message.edit(content=session.data_context["bundle_log"])
+            except Exception:
+                pass
+
+    await handle_nav_bundles(interaction, session)
+
+
+async def handle_run_monthly_digest(interaction: discord.Interaction, session: MenuSession, payload: str = None):
+    if not interaction.response.is_done():
+        await interaction.response.defer(ephemeral=True)
+
+    lib = ContextLibrary()
+    ec_entries = [e for e in lib.query(source_type="ec_transcript") if not e.excluded]
+    target_month = ec_entries[0].date[:7] if ec_entries else datetime.now(timezone.utc).strftime("%Y-%m")
+
+    steps = [f"Gather EC Transcripts & GitHub Activity ({target_month})", "Run Digest & Queue Ledger Proposals"]
+    progress = ProgressIndicator(interaction, steps, "Monthly EC Digest", use_followup=True)
+    await progress.update(0, "🟩")
+    await progress.update(1, "🟦")
+
+    try:
+        async with _library_sync_lock:
+            digest_path, proposed_count = await run_monthly_digest("ec_transcript", target_month, lib)
+        await progress.update(1, "🟩")
+        if digest_path:
+            session.data_context["bundle_log"] = (
+                f"✅ Generated `{digest_path.name}` ({proposed_count} ledger proposal(s) queued)."
+            )
+            if progress.message:
+                await progress.message.edit(
+                    content=f"✅ Monthly EC Digest for `{target_month}` generated! Queued **{proposed_count}** proposal(s) in Review Queue."
+                )
+        else:
+            session.data_context["bundle_log"] = f"ℹ️ No EC transcripts found for `{target_month}`."
+            if progress.message:
+                await progress.message.edit(content=session.data_context["bundle_log"])
+    except Exception as e:
+        session.data_context["bundle_log"] = f"❌ Monthly digest failed: {e}"
+        if progress.message:
+            try:
+                await progress.message.edit(content=session.data_context["bundle_log"])
+            except Exception:
+                pass
+
+    await handle_nav_bundles(interaction, session)
+
+
 async def handle_nav_review(interaction: discord.Interaction, session: MenuSession, payload: str = None):
     if not interaction.response.is_done():
         await interaction.response.defer(ephemeral=True)
@@ -322,7 +516,7 @@ async def handle_nav_review(interaction: discord.Interaction, session: MenuSessi
     session.current_screen = "REVIEW"
     await session_store.put_async(session.session_id, session)
 
-    queue = load_queue()
+    queue = await asyncio.to_thread(load_queue)
     if not queue:
         content = "⚖️ **Review Queue**\n\n🎉 *No pending AI ledger updates to review! You are all caught up.*"
         buttons = [ButtonSpec(label="◀ Back", action="nav_main", style=discord.ButtonStyle.secondary, row=0)]
@@ -353,9 +547,17 @@ async def handle_nav_settings(interaction: discord.Interaction, session: MenuSes
     session.current_screen = "SETTINGS"
     await session_store.put_async(session.session_id, session)
 
+    unmapped = await asyncio.to_thread(get_unmapped_entities)
+    top_unmapped = sorted(unmapped.items(), key=lambda kv: kv[1].get("count", 0), reverse=True)[:5]
+
     content = "⚙️ **Context Engine Settings**\n\n"
     content += "- **Full System Sync**: Pulls live Discord activity (current & unfinalized prior months), Fireflies transcripts, GitHub snapshot docs, and indexes sources.\n"
-    content += "- **Flush Caches**: Clears temporary AI context and pipeline caches. Run this if identity mappings or GitHub payloads appear stale.\n\n"
+    content += "- **Flush Caches**: Clears temporary AI context and pipeline caches.\n"
+    content += f"- **Unmapped Entity Aliases Tracked:** `{len(unmapped)}`\n"
+    if top_unmapped:
+        sample = ", ".join(f"`{name}`" for name, _ in top_unmapped)
+        content += f"  *(Top unmapped: {sample})*\n"
+    content += "\n"
 
     sync_log = session.data_context.get("sync_log")
     if sync_log:
@@ -374,15 +576,17 @@ async def handle_flush_caches(interaction: discord.Interaction, session: MenuSes
     if not interaction.response.is_done():
         await interaction.response.defer(ephemeral=True)
 
-    cache_dir = Path(config.CACHE_DIR)
-    deleted_files = 0
+    def _clear() -> int:
+        cache_dir = Path(config.CACHE_DIR)
+        deleted = 0
+        if cache_dir.exists():
+            for root, _, files in os.walk(cache_dir):
+                for file in files:
+                    os.remove(os.path.join(root, file))
+                    deleted += 1
+        return deleted
 
-    if cache_dir.exists():
-        for root, _, files in os.walk(cache_dir):
-            for file in files:
-                os.remove(os.path.join(root, file))
-                deleted_files += 1
-
+    deleted_files = await asyncio.to_thread(_clear)
     session.data_context["sync_log"] = f"✅ Flushed {deleted_files} cached pipeline files."
     await handle_nav_settings(interaction, session)
 
@@ -502,41 +706,43 @@ async def handle_run_summarizer(interaction: discord.Interaction, session: MenuS
 
 
 async def handle_review_action(interaction: discord.Interaction, session: MenuSession, payload: str | None = None):
-    queue = load_queue()
-    if not queue:
-        return await handle_nav_review(interaction, session)
+    def _apply_review():
+        queue = load_queue()
+        if not queue:
+            return
+        item = queue.pop(0)
+        if payload == "skip":
+            queue.append(item)
+            save_queue(queue)
+        elif payload == "reject":
+            save_queue(queue)
+        elif payload == "accept":
+            ledger_path = Path(config.META_DIR) / "threads_ledger.json"
+            ledger = load_threads_ledger(ledger_path)
+            tid = item.get("thread_id")
 
-    item = queue.pop(0)
+            if tid not in ledger:
+                ledger[tid] = ThreadEntry(
+                    title=f"New Thread: {tid}", category="other", status=item.get("status", "active"),
+                    summary="AI proposed thread. Needs human summary.", last_updated=item.get("date", ""),
+                    last_updated_by_run=item.get("source_run", "")
+                )
+            entry = ledger[tid]
+            if item.get("status"): entry.status = item.get("status")
+            if item.get("date"): entry.last_updated = item.get("date")
+            if item.get("source_run"): entry.last_updated_by_run = item.get("source_run")
 
-    if payload == "skip":
-        queue.append(item)
-        save_queue(queue)
-    elif payload == "reject":
-        save_queue(queue)
-    elif payload == "accept":
-        ledger_path = Path(config.META_DIR) / "threads_ledger.json"
-        ledger = load_threads_ledger(ledger_path)
-        tid = item.get('thread_id')
+            entry.history.append(ThreadHistoryNote(
+                date=item.get("date"), note=item.get("history_note"), source_entry=item.get("source_run")
+            ))
 
-        if tid not in ledger:
-            ledger[tid] = ThreadEntry(
-                title=f"New Thread: {tid}", category="other", status=item.get('status', 'active'),
-                summary="AI proposed thread. Needs human summary.", last_updated=item.get('date', ''),
-                last_updated_by_run=item.get('source_run', '')
+            ledger_path.write_text(
+                json.dumps({k: v.model_dump(exclude_none=True) for k, v in ledger.items()}, indent=2),
+                encoding="utf-8",
             )
-        entry = ledger[tid]
-        if item.get('status'): entry.status = item.get('status')
-        if item.get('date'): entry.last_updated = item.get('date')
-        if item.get('source_run'): entry.last_updated_by_run = item.get('source_run')
+            save_queue(queue)
 
-        entry.history.append(ThreadHistoryNote(
-            date=item.get('date'), note=item.get('history_note'), source_entry=item.get('source_run')
-        ))
-
-        ledger_path.write_text(json.dumps({k: v.model_dump(exclude_none=True) for k, v in ledger.items()}, indent=2),
-                               encoding="utf-8")
-        save_queue(queue)
-
+    await asyncio.to_thread(_apply_review)
     await handle_nav_review(interaction, session)
 
 
@@ -554,6 +760,9 @@ class ScribeMenuCog(commands.Cog):
             "nav_review": handle_nav_review,
             "nav_settings": handle_nav_settings,
             "nav_fireflies": handle_nav_fireflies,
+            "nav_ff_classify": handle_nav_ff_classify,
+            "ff_classify_skip": handle_ff_classify_skip,
+            "ff_set_tier": handle_ff_set_tier,
             "ff_sync": handle_ff_sync,
             "ff_prune_preview": handle_ff_prune_preview,
             "ff_prune_exec": handle_ff_prune_exec,
@@ -561,6 +770,8 @@ class ScribeMenuCog(commands.Cog):
             "req_bundle": handle_req_bundle,
             "run_full_sync": handle_run_full_sync,
             "run_summarizer": handle_run_summarizer,
+            "run_build_guide": handle_run_build_guide,
+            "run_monthly_digest": handle_run_monthly_digest,
             "review_action": handle_review_action,
         })
 

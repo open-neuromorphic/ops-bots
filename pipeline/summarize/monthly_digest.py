@@ -1,4 +1,3 @@
-import asyncio
 import json
 from datetime import datetime, timezone
 from pathlib import Path
@@ -7,6 +6,8 @@ import logging
 
 import config
 from context_engine.library_index import ContextLibrary
+from models.library import AudienceTier
+from models.meta import load_threads_ledger
 from pipeline.summarize.format_detect import detect_ec_transcript_format, assign_priority_bucket
 from services.llm import route_with_retry, TaskType
 from models.requests import LLMRequest
@@ -37,7 +38,9 @@ def _append_to_review_queue(proposed_deltas: list[dict]):
     queue = []
     if queue_path.exists():
         try:
-            queue = json.loads(queue_path.read_text(encoding="utf-8"))
+            raw = queue_path.read_text(encoding="utf-8").strip()
+            if raw:
+                queue = json.loads(raw)
         except Exception as e:
             logger.warning(f"Could not load review queue: {e}")
     queue.extend(proposed_deltas)
@@ -45,19 +48,20 @@ def _append_to_review_queue(proposed_deltas: list[dict]):
     logger.info(f"Added {len(proposed_deltas)} proposed ledger updates to pending_review.json")
 
 
-async def run_monthly_digest(source_key: str, month: str, lib: ContextLibrary):
+async def run_monthly_digest(source_key: str, month: str, lib: ContextLibrary) -> tuple[Path | None, int]:
     logger.info(f"Generating monthly digest for {source_key} ({month})...")
     digests_dir = Path(config.DIGESTS_DIR)
     digests_dir.mkdir(parents=True, exist_ok=True)
     raw_content = ""
     format_type = "unknown"
+    digest_tier: AudienceTier = "ec"
 
     if source_key in ["ec_transcript", "meeting_transcript"]:
         matches = lib.query(source_type=source_key)
         month_matches = [m for m in matches if m.date.startswith(month) and not m.excluded]
         if not month_matches:
             logger.info(f"No valid transcripts found for {month}.")
-            return
+            return None, 0
         for match in month_matches:
             source_p = Path(match.source_path) if match.source_path else None
             if source_p and source_p.exists():
@@ -65,7 +69,6 @@ async def run_monthly_digest(source_key: str, month: str, lib: ContextLibrary):
                 format_type = detect_ec_transcript_format(text)
                 raw_content += f"## {match.title} ({match.date}) [Format: {format_type}]\n{text}\n\n"
 
-        # Inject GitHub Activity for EC Reports
         if source_key == "ec_transcript":
             from pipeline.ingest.github_activity import fetch_activity
             gh_content = ""
@@ -83,30 +86,44 @@ async def run_monthly_digest(source_key: str, month: str, lib: ContextLibrary):
 
     elif source_key.startswith("discord:"):
         channel_key = source_key.split(":")[1]
+        chan_conf = next((c for c in config.DISCORD_CHANNELS if c.key == channel_key), None)
+        digest_tier = chan_conf.audience_tier if chan_conf else "ec"
         cached_path = await fetch_monthly_channel_history(channel_key, month)
-        entry_id = f"discord:{channel_key}:{month}"
-        lib.add_or_update(
-            entry_id=entry_id, title=f"Discord History: #{channel_key} ({month})",
-            date=f"{month}-01", source_type="discord_history",
-            category_tag=channel_key, source_path=str(cached_path), audience_tier="ec"
-        )
         raw_content = cached_path.read_text(encoding="utf-8")
         format_type = "raw_asr"
         if "*No messages found for this period.*" in raw_content:
             logger.info(f"No Discord messages found in #{channel_key} for {month}. Skipping digest.")
-            return
+            return None, 0
+        entry_id = f"discord:{channel_key}:{month}"
+        lib.add_or_update(
+            entry_id=entry_id, title=f"Discord History: #{channel_key} ({month})",
+            date=f"{month}-01", source_type="discord_history",
+            category_tag=channel_key, source_path=str(cached_path), audience_tier=digest_tier
+        )
     else:
         logger.warning(f"Unknown source {source_key}. Aborting.")
-        return
+        return None, 0
 
     priority = assign_priority_bucket(source_key.replace("discord:", ""), format_type)
     task_type = TaskType.STRONG.value if priority == 3 else TaskType.FAST.value
 
     guide_path = Path(config.META_DIR) / "guide_context.md"
-    guide_text = guide_path.read_text(encoding="utf-8") if guide_path.exists() else ""
+    guide_text = guide_path.read_text(encoding="utf-8").strip() if guide_path.exists() else ""
 
-    system_prompt = render_template("prompts/monthly_digest_system.j2", source_key=source_key,
-                                    guide_text=guide_text.strip() if guide_text else None)
+    ledger = load_threads_ledger(Path(config.META_DIR) / "threads_ledger.json")
+    if ledger:
+        ledger_lines = [
+            f"- `{tid}` ({t.status}): {t.title}"
+            for tid, t in sorted(ledger.items())
+        ]
+        ledger_block = "Current Active Threads Ledger IDs:\n" + "\n".join(ledger_lines)
+        guide_text = (guide_text + "\n\n" + ledger_block).strip() if guide_text else ledger_block
+
+    system_prompt = render_template(
+        "prompts/monthly_digest_system.j2",
+        source_key=source_key,
+        guide_text=guide_text or None,
+    )
 
     req = LLMRequest(
         task_type=task_type,
@@ -123,7 +140,7 @@ async def run_monthly_digest(source_key: str, month: str, lib: ContextLibrary):
         digest_response = MonthlyDigestResponse.model_validate_json(response.content)
     except Exception as e:
         logger.error(f"Failed to parse monthly digest JSON: {e}")
-        return
+        return None, 0
 
     now_iso = datetime.now(timezone.utc).isoformat()
     frontmatter = f"---\ndate_generated: {now_iso}\nmodel_used: {response.model_used}\ndigest_month: {month}\nsource_key: {source_key}\n---\n\n"
@@ -144,6 +161,7 @@ async def run_monthly_digest(source_key: str, month: str, lib: ContextLibrary):
         entry_id=digest_entry_id, title=f"Monthly Digest: {source_key} ({month})",
         date=f"{month}-28", source_type="event_digest",
         category_tag=source_key.replace("discord:", ""),
-        source_path=str(digest_path), audience_tier="ec"
+        source_path=str(digest_path), audience_tier=digest_tier
     )
     logger.info(f"Digest created and registered: {digest_path}")
+    return digest_path, len(proposed_deltas)

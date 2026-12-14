@@ -7,10 +7,12 @@ import logging
 
 logger = logging.getLogger(__name__)
 
+
 class ThreadHistoryNote(BaseModel):
     date: str
     note: str
     source_entry: str
+
 
 class ThreadEntry(BaseModel):
     title: str
@@ -23,23 +25,38 @@ class ThreadEntry(BaseModel):
     related_entities: List[str] = []
     confidentiality_note: Optional[str] = None
 
+
 class VerificationStatus(str, Enum):
     UNVERIFIED = "unverified"
     PENDING_CHALLENGE = "pending_challenge"
     VERIFIED = "verified"
+
 
 class EntityEntry(BaseModel):
     canonical_name: str = ""
     discord_handles: List[str] = []
     fathom_names: List[str] = []
     github_username: Optional[str] = None
-    transcript_aliases: List[str] = []  # Added for SCO v1.6 Semantic normalizations
+    transcript_aliases: List[str] = []
     role: Optional[str] = None
     notes: Optional[str] = None
     misheard_as: List[str] = []
     verification_status: VerificationStatus = VerificationStatus.UNVERIFIED
     verification_token: Optional[str] = None
     social_links: Dict[str, str] = Field(default_factory=dict)
+
+
+class LibrarySyncState(BaseModel):
+    last_full_sync_at: Optional[str] = None
+    last_discord_sync_at: Optional[str] = None
+    last_fireflies_sync_at: Optional[str] = None
+    last_github_sync_at: Optional[str] = None
+    last_sync_summary: Optional[str] = None
+    discord_months_refreshed: int = 0
+    fireflies_newly_archived: int = 0
+    github_updated: int = 0
+    library_updated: int = 0
+
 
 def load_threads_ledger(path: Path) -> Dict[str, ThreadEntry]:
     """Safely loads and validates the threads ledger."""
@@ -51,6 +68,7 @@ def load_threads_ledger(path: Path) -> Dict[str, ThreadEntry]:
     except Exception as e:
         logger.error(f"Error loading threads ledger from {path}: {e}")
         return {}
+
 
 def load_entity_glossary(path: Path) -> Dict[str, Any]:
     """Safely loads the entity glossary. Values may be EntityEntry or dict."""

@@ -1,8 +1,9 @@
 import asyncio
 import json
 from pathlib import Path
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import logging
+from typing import Awaitable, Callable
 from pydantic import BaseModel, Field
 import config
 from models.meta import load_entity_glossary, EntityEntry
@@ -42,47 +43,127 @@ def _build_sanitized_glossary_guide() -> str | None:
     return "Entity Glossary (aliases for speaker disambiguation):\n" + json.dumps(sanitized, indent=2)
 
 
+def _select_summary_candidates(
+    lib: ContextLibrary,
+    max_tier: str | None = None,
+    since: str | None = None,
+    older_than_days: int | None = None,
+    now: datetime | None = None,
+) -> list:
+    transcripts = (
+        lib.query(source_type="meeting_transcript", since=since, max_tier=max_tier)
+        + lib.query(source_type="ec_transcript", since=since, max_tier=max_tier)
+        + lib.query(source_type="discord_history", since=since, max_tier=max_tier)
+    )
+    transcripts.sort(key=lambda e: e.date, reverse=True)
+
+    cutoff_str: str | None = None
+    if older_than_days is not None:
+        ref = now.astimezone(timezone.utc) if now else datetime.now(timezone.utc)
+        cutoff_str = (ref - timedelta(days=older_than_days)).strftime("%Y-%m-%d")
+
+    selected = []
+    for entry in transcripts:
+        if entry.excluded or not entry.source_path:
+            continue
+        if cutoff_str is not None and entry.date >= cutoff_str:
+            continue
+        if not Path(entry.source_path).exists():
+            continue
+        selected.append(entry)
+    return selected
+
+
+def get_stale_summary_entries(
+    lib: ContextLibrary,
+    force: bool = False,
+    max_tier: str | None = None,
+    since: str | None = None,
+    older_than_days: int | None = None,
+    now: datetime | None = None,
+) -> list:
+    candidates = _select_summary_candidates(
+        lib, max_tier=max_tier, since=since, older_than_days=older_than_days, now=now
+    )
+    if force:
+        return candidates
+    return [e for e in candidates if is_summary_stale(e, Path(e.source_path))]
+
+
+def count_stale_summaries(
+    lib: ContextLibrary,
+    max_tier: str | None = None,
+    since: str | None = None,
+    older_than_days: int | None = None,
+    force: bool = False,
+    now: datetime | None = None,
+) -> tuple[int, int]:
+    """Returns (total_stale_entries, entries_requiring_llm_calls)."""
+    stale = get_stale_summary_entries(
+        lib, force=force, max_tier=max_tier, since=since, older_than_days=older_than_days, now=now
+    )
+    llm_needed = 0
+    for entry in stale:
+        try:
+            if Path(entry.source_path).stat().st_size >= 5000:
+                llm_needed += 1
+        except OSError:
+            pass
+    return len(stale), llm_needed
+
+
 async def summarize_stale_transcripts(
     lib: ContextLibrary,
     force: bool = False,
     max_items: int | None = None,
     delay_seconds: float = 0.0,
+    max_tier: str | None = None,
+    since: str | None = None,
+    older_than_days: int | None = None,
+    progress_cb: Callable[[int, int, str], Awaitable[None]] | None = None,
 ) -> int:
-    transcripts = (
-        lib.query(source_type="meeting_transcript")
-        + lib.query(source_type="ec_transcript")
-        + lib.query(source_type="discord_history")
+    stale_entries = await asyncio.to_thread(
+        get_stale_summary_entries,
+        lib,
+        force,
+        max_tier,
+        since,
+        older_than_days,
     )
+    if not stale_entries:
+        return 0
 
     meta_dir = Path(config.META_DIR)
     guide_path = meta_dir / "guide_context.md"
-    ec_guide_text = guide_path.read_text(encoding="utf-8").strip() if guide_path.exists() else None
-    non_ec_guide_text = _build_sanitized_glossary_guide()
+    ec_guide_text = (
+        (await asyncio.to_thread(guide_path.read_text, encoding="utf-8")).strip()
+        if guide_path.exists()
+        else None
+    )
+    non_ec_guide_text = await asyncio.to_thread(_build_sanitized_glossary_guide)
 
     summaries_dir = Path(config.SUMMARIES_DIR)
     summaries_dir.mkdir(parents=True, exist_ok=True)
 
     summarized_count = 0
     llm_calls = 0
+    total_stale = len(stale_entries)
 
     with lib.batch():
-        for entry in transcripts:
+        for idx, entry in enumerate(stale_entries, start=1):
             if max_items is not None and llm_calls >= max_items:
                 logger.info(f"Reached --limit {max_items} LLM calls for this run; stopping cleanly.")
                 break
-
-            if entry.excluded or not entry.source_path:
-                continue
 
             source_p = Path(entry.source_path)
             if not source_p.exists():
                 continue
 
-            if not force and not is_summary_stale(entry, source_p):
-                continue
+            if progress_cb:
+                await progress_cb(idx, total_stale, entry.title)
 
             logger.info(f"Summarizing: {entry.title} ({entry.date})")
-            source_text = source_p.read_text(encoding="utf-8")
+            source_text = await asyncio.to_thread(source_p.read_text, encoding="utf-8")
             source_bytes = len(source_text.encode("utf-8"))
             now_iso = datetime.now(timezone.utc).isoformat()
 
@@ -139,9 +220,9 @@ async def summarize_stale_transcripts(
             final_content = frontmatter + response_content
             summary_filename = f"summary_{entry.id.replace(':', '_')}.md"
             summary_p = summaries_dir / summary_filename
-            summary_p.write_text(final_content, encoding="utf-8")
+            await asyncio.to_thread(summary_p.write_text, final_content, encoding="utf-8")
 
-            source_hash = hash_of(source_p)
+            source_hash = await asyncio.to_thread(hash_of, source_p)
             lib.add_or_update(
                 entry.id,
                 summary_path=str(summary_p),

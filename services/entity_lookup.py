@@ -1,7 +1,13 @@
+import json
+import os
 import re
+from datetime import datetime, timezone
 from pathlib import Path
 import config
 from models.meta import load_entity_glossary, EntityEntry
+
+_recorded_unmapped_cache: set[str] = set()
+_recorded_cache_dir: str | None = None
 
 
 def _get_glossary():
@@ -17,14 +23,56 @@ def normalize_entity(name: str) -> str:
         name = str(name).lower()
         name = name.strip("@.,;:!?\"'()[]{}<> \t\n\r")
         name = name.replace("_", " ").replace("-", " ")
-        # Collapse multiple spaces
         return re.sub(r'\s+', ' ', name).strip()
     except Exception:
-        # Failsafe for unexpected data types
         return str(name).lower().strip()
 
 
-def _resolve_any(raw_name: str) -> str:
+def _record_unmapped(raw_name: str, source_platform: str) -> None:
+    global _recorded_unmapped_cache, _recorded_cache_dir
+
+    default_cache = str(Path(os.path.expanduser(config.settings.LIBRARY_BASE_DIR)) / "cache")
+    if os.getenv("PYTEST_CURRENT_TEST") and os.path.abspath(config.CACHE_DIR) == os.path.abspath(default_cache):
+        return
+
+    if _recorded_cache_dir != config.CACHE_DIR:
+        _recorded_unmapped_cache = set()
+        _recorded_cache_dir = config.CACHE_DIR
+
+    mem_key = f"{source_platform}:{raw_name}"
+    if mem_key in _recorded_unmapped_cache:
+        return
+    _recorded_unmapped_cache.add(mem_key)
+
+    try:
+        cache_dir = Path(config.CACHE_DIR)
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        path = cache_dir / "unmapped_entities.json"
+        raw = path.read_text(encoding="utf-8").strip() if path.exists() else ""
+        data = json.loads(raw) if raw else {}
+        entry = data.get(raw_name, {"platforms": [], "count": 0})
+        if source_platform not in entry["platforms"]:
+            entry["platforms"].append(source_platform)
+        entry["count"] = int(entry.get("count", 0)) + 1
+        entry["last_seen"] = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        data[raw_name] = entry
+        path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def get_unmapped_entities() -> dict[str, dict]:
+    path = Path(config.CACHE_DIR) / "unmapped_entities.json"
+    if not path.exists():
+        return {}
+    try:
+        raw = path.read_text(encoding="utf-8").strip()
+        return json.loads(raw) if raw else {}
+    except Exception:
+        return {}
+
+
+def _resolve_any(raw_name: str, source_platform: str = "unknown") -> str:
     """Core resolution logic checking all glossary aliases and enforcing canonical substitution."""
     if not raw_name or raw_name.lower() in ("unknown", "ghost"):
         return "[UNMAPPED: ghost]"
@@ -34,7 +82,6 @@ def _resolve_any(raw_name: str) -> str:
 
     for key, data in glossary.items():
         if isinstance(data, EntityEntry):
-            # Aggregate every known alias across platforms
             all_aliases = []
             if data.canonical_name: all_aliases.append(data.canonical_name)
             if data.github_username: all_aliases.append(data.github_username)
@@ -42,18 +89,16 @@ def _resolve_any(raw_name: str) -> str:
             all_aliases.extend(data.fathom_names)
             all_aliases.extend(data.transcript_aliases)
             all_aliases.extend(data.misheard_as)
-            all_aliases.append(key)  # Ensure the JSON key itself acts as an alias
+            all_aliases.append(key)
 
-            # Normalize aliases for comparison
             norm_aliases = [normalize_entity(a) for a in all_aliases if a]
 
             if norm_raw in norm_aliases:
-                # Enforce Canonical Substitution
                 if data.canonical_name:
                     return data.canonical_name
-                # Fallback if the user forgot to set canonical_name: Title Case the key
                 return key.replace("_", " ").title()
 
+    _record_unmapped(raw_name, source_platform)
     return f"[UNMAPPED: {raw_name}]"
 
 
@@ -73,14 +118,14 @@ def get_github_handle_for_discord(discord_handle: str) -> str | None:
 
 def resolve_github_author(github_username: str) -> str:
     """Resolves a GitHub username to a canonical name, flagging unmapped entities."""
-    return _resolve_any(github_username)
+    return _resolve_any(github_username, source_platform="github")
 
 
 def resolve_discord_author(discord_handle: str) -> str:
     """Resolves a Discord handle to a canonical name, flagging unmapped entities."""
-    return _resolve_any(discord_handle)
+    return _resolve_any(discord_handle, source_platform="discord")
 
 
 def resolve_git_author(name_or_email: str) -> str:
     """Resolves raw git commit authors (names or emails) against canonical properties."""
-    return _resolve_any(name_or_email)
+    return _resolve_any(name_or_email, source_platform="git")
