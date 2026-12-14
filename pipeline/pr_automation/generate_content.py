@@ -88,7 +88,6 @@ async def generate_draft(issue: IssueContext) -> ContentDraft:
         system=system_prompt,
         response_schema=PRDraftResponse.model_json_schema(),
         multimodal_data=multimodal_data if multimodal_data else None,
-        confidential=False
     )
 
     response = await route_with_retry(req, max_attempts=4)

@@ -52,10 +52,20 @@ async def fetch_activity(owner: str, repo: str, days_closed: int = 30) -> Activi
     open_issues_xml = []
     closed_issues_xml = []
 
+    open_prs_md = []
+    closed_prs_md = []
+    open_issues_md = []
+    closed_issues_md = []
+
     for item in all_items:
         is_pr = item.pull_request is not None
         tag = "pull_request" if is_pr else "issue"
         tag_id = f"gh:{repo}:{'pr' if is_pr else 'issue'}:{item.number}"
+
+        author_raw = item.user.login if item.user else "ghost"
+        author_resolved = resolve_github_author(author_raw)
+        label_str = f" [{', '.join(l.name for l in item.labels)}]" if item.labels else ""
+        md_line = f"- #{item.number}: {item.title} ({author_resolved}){label_str}"
 
         cache_key = f"{tag_id.replace(':', '_')}.xml"
         cached_path = cache_get(cache_key, subdir="github_items")
@@ -79,8 +89,6 @@ async def fetch_activity(owner: str, repo: str, days_closed: int = 30) -> Activi
 
         if not use_cache:
             item_xml = []
-            author_raw = item.user.login if item.user else "ghost"
-            author_resolved = resolve_github_author(author_raw)
             labels_lower = [l.name.lower() for l in item.labels]
 
             created_at_val = item.created_at or ""
@@ -141,13 +149,17 @@ async def fetch_activity(owner: str, repo: str, days_closed: int = 30) -> Activi
         if is_pr:
             if item.state == "open":
                 open_prs_xml.append(item_xml_str)
+                open_prs_md.append(md_line)
             else:
                 closed_prs_xml.append(item_xml_str)
+                closed_prs_md.append(md_line)
         else:
             if item.state == "open":
                 open_issues_xml.append(item_xml_str)
+                open_issues_md.append(md_line)
             else:
                 closed_issues_xml.append(item_xml_str)
+                closed_issues_md.append(md_line)
 
     if open_prs_xml or closed_prs_xml:
         xml_content.append("  <pull_requests>")
@@ -174,6 +186,7 @@ async def fetch_activity(owner: str, repo: str, days_closed: int = 30) -> Activi
         xml_content.append("  </issues>")
 
     commits = await get_recent_commits(owner, repo, date_since)
+    commits_md = []
     if commits:
         xml_content.append(f'  <recent_commits lookback_days="{days_closed}">')
         for c in commits:
@@ -187,6 +200,24 @@ async def fetch_activity(owner: str, repo: str, days_closed: int = 30) -> Activi
 
             xml_content.append(
                 f'    <commit sha="{sha}" author="{escape_xml(author_resolved)}">{escape_xml(msg)}</commit>')
+            commits_md.append(f"- `{c['sha'][:7]}` ({author_resolved}): {msg}")
         xml_content.append(f'  </recent_commits>')
 
-    return ActivityBundle(owner=owner, repo=repo, xml_content="\n".join(xml_content))
+    md_sections = []
+    if open_prs_md:
+        md_sections.append("#### Open Pull Requests\n" + "\n".join(open_prs_md))
+    if closed_prs_md:
+        md_sections.append(f"#### Recently Closed Pull Requests (Last {days_closed} Days)\n" + "\n".join(closed_prs_md))
+    if open_issues_md:
+        md_sections.append("#### Open Issues\n" + "\n".join(open_issues_md))
+    if closed_issues_md:
+        md_sections.append(f"#### Recently Closed Issues (Last {days_closed} Days)\n" + "\n".join(closed_issues_md))
+    if commits_md:
+        md_sections.append(f"#### Recent Commits (Last {days_closed} Days)\n" + "\n".join(commits_md))
+
+    return ActivityBundle(
+        owner=owner,
+        repo=repo,
+        formatted_markdown="\n\n".join(md_sections),
+        xml_content="\n".join(xml_content),
+    )

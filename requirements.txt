@@ -10,7 +10,7 @@ certifi~=2025.0
 charset-normalizer~=3.0
 config~=0.0
 discord.py==2.4.0
-frozenlist~=1.0d
+frozenlist~=1.0
 google-api-core~=2.0
 google-api-python-client~=2.0
 google-auth~=2.0

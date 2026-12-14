@@ -31,7 +31,7 @@ EXCLUDED_FILES_PATTERNS = [
 
 INCLUDE_PATTERNS = [
     "*.py", "*.pyi", "requirements.txt", "pyproject.toml", "pytest.ini",
-    "CLAUDE.md", "README.md", "*.j2", "*.json", "*.yaml", "*.yml",
+    "AI.md", "README.md", "*.j2", "*.json", "*.yaml", "*.yml",
     "*.sh", "*.service", "*.env.example"
 ]
 
@@ -83,7 +83,7 @@ def get_bot_allowed_paths(bot_name: str) -> list[str]:
     manifest = BOTS[bot_name]
     paths = [
         "README.md",
-        "CLAUDE.md",
+        "AI.md",
         ".env.example",
         "bot_config.example.json",
         "generate_context.py",
@@ -213,7 +213,7 @@ def get_fence(content: str) -> str:
 
 
 def should_skip_content(filename: str, content: str) -> bool:
-    if filename in {"generate_context.py", "formatter.py", "test_extractors.py"}:
+    if filename in {"generate_context.py", "formatter.py"}:
         return False
     return bool(
         PEM_PRIVATE_KEY_RE.search(content)
