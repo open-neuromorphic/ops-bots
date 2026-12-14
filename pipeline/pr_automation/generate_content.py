@@ -1,351 +1,420 @@
 #!/usr/bin/env python3
-
 import argparse
+import fnmatch
 import os
+import re
+import subprocess
 import sys
-from pathlib import Path
 from datetime import datetime
-import fnmatch  # For wildcard matching similar to shell
+from pathlib import Path
 
-# --- Configuration ---
-# Use Path objects for easier manipulation
-PROJECT_ROOT = Path(".").resolve()  # Get absolute path of current dir
+PROJECT_ROOT = Path(__file__).resolve().parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
-# Output files (relative to PROJECT_ROOT, placed in tmp/)
+from core.manifest import BOTS, CORE_FILES
+
 TMP_DIR = PROJECT_ROOT / "tmp"
-FULL_OUTPUT_FILE = TMP_DIR / "output_full.md"  # Changed to .md for markdown compatibility
-DIFF_OUTPUT_FILE = TMP_DIR / "output_diff.md"  # Changed to .md for markdown compatibility
+DEFAULT_OUTPUT_FILENAME = "ops-bots-code-dump.md"
 
-# Files/Directories to EXCLUDE (relative to PROJECT_ROOT)
-# Use forward slashes, Pathlib handles OS conversion
-EXCLUDED_DIRS = [
-    ".git",
-    "node_modules",
-    "tmp",  # Exclude the output directory itself
-    "assets/images",
-    "assets/source-assets",
-    "static",  # Often contains large generated or vendor assets
-    ".idea",
-    ".vscode",
-    "public",  # Hugo output directory
-    "resources",  # Hugo generated assets cache
-    "__pycache__",  # Python cache
-    ".venv",  # Common python virtualenv name
-    "venv",  # Common python virtualenv name
-]
+EXCLUDED_DIRS = {
+    ".git", ".idea", ".vscode", "__pycache__",
+    ".pytest_cache", ".mypy_cache", ".ruff_cache",
+    ".venv", "venv", "tmp", "logs", "secrets", "dist", "build"
+}
 
-# Specific file patterns/names to EXCLUDE (matched anywhere)
 EXCLUDED_FILES_PATTERNS = [
-    ".DS_Store",
-    "hugo_stats.json",
-    ".hugo_build.lock",
-    str(FULL_OUTPUT_FILE.name),  # Exclude the output files by name
-    str(DIFF_OUTPUT_FILE.name),  # Exclude the output files by name
-    "*.pyc",
-    "*~",  # Backup files
-    "package-lock.json",  # EXCLUDE package-lock.json
+    ".DS_Store", "*.pyc", "*~", "*.pid", ".*.pid", "*.log",
+    "discord-bot-code-dump.md", "ops-bots-code-dump.md", "context-*.md",
+    "onm_website_hugo_code_bundle.md", "credentials.json", "token*.json"
 ]
 
-# File patterns/names to INCLUDE
 INCLUDE_PATTERNS = [
-    "*.html",
-    "*.md",
-    "*.toml",
-    "*.json",
-    "*.yaml",
-    "*.yml",
-    "*.scss",
-    "*.js",
-    "*.php",
-    "*.py",
-    "*.sh",
-    ".gitignore",
-    "Dockerfile",
-    "LICENSE",
-    "README.md",
-    "go.mod",
-    "go.sum",
-    "package.json",
-    "nginx.conf",
+    "*.py", "*.pyi", "requirements.txt", "pyproject.toml", "pytest.ini",
+    "CLAUDE.md", "README.md", "*.j2", "*.json", "*.yaml", "*.yml",
+    "*.sh", "*.service", "*.env.example"
 ]
 
 
-# --- End Configuration ---
-
-def log(message):
-    """Prints a formatted log message to stderr."""
+def log(message: str) -> None:
     print(f"[CONTEXT GEN] {message}", file=sys.stderr)
 
 
-def should_ignore(path: Path, root: Path) -> bool:
-    """Checks if a given path should be ignored based on config."""
-    relative_path_str = str(path.relative_to(root))
-    path_str = str(path)  # Full path for pattern matching if needed
-
-    # Check excluded directories (match anywhere in the relative path)
-    parts = path.relative_to(root).parts
-    for excluded_dir in EXCLUDED_DIRS:
-        norm_excluded = excluded_dir.replace('/', os.sep)  # Normalize slashes
-        if norm_excluded in parts or relative_path_str.startswith(norm_excluded + os.sep):
-            return True
-
-    # Check excluded file patterns/names against the filename
-    for pattern in EXCLUDED_FILES_PATTERNS:
-        if fnmatch.fnmatch(path.name, pattern):
-            return True
-
+def should_ignore(path: Path, root: Path, output_file: Path | None = None) -> bool:
+    if output_file and path.resolve() == output_file.resolve():
+        return True
+    rel_parts = path.relative_to(root).parts
+    if any(part in EXCLUDED_DIRS or part.endswith(".egg-info") for part in rel_parts):
+        return True
+    if path.name == ".env" or (path.name.startswith(".env.") and path.name != ".env.example"):
+        return True
+    if any(fnmatch.fnmatch(path.name, pattern) for pattern in EXCLUDED_FILES_PATTERNS):
+        return True
     return False
 
 
 def should_include(filename: str) -> bool:
-    """Checks if a filename matches any include pattern."""
-    for pattern in INCLUDE_PATTERNS:
-        if fnmatch.fnmatch(filename, pattern):
+    return any(fnmatch.fnmatch(filename.lower(), pattern.lower()) for pattern in INCLUDE_PATTERNS)
+
+
+def walk_repo_files(root: Path, output_file: Path | None = None) -> list[Path]:
+    repo_files: list[Path] = []
+    for current_dir_str, dir_names, file_names in os.walk(root, topdown=True):
+        current_path = Path(current_dir_str)
+        dir_names[:] = sorted(
+            d for d in dir_names
+            if d not in EXCLUDED_DIRS
+            and not d.endswith(".egg-info")
+            and (not d.startswith(".") or d == ".github")
+        )
+        for filename in sorted(file_names):
+            file_path = current_path / filename
+            if not should_ignore(file_path, root, output_file):
+                repo_files.append(file_path)
+    repo_files.sort()
+    return repo_files
+
+
+def get_bot_allowed_paths(bot_name: str) -> list[str]:
+    manifest = BOTS[bot_name]
+    paths = [
+        "README.md",
+        "CLAUDE.md",
+        ".env.example",
+        "bot_config.example.json",
+        "generate_context.py",
+        "templates/",
+        manifest.entrypoint,
+    ]
+    for cog in manifest.cogs:
+        paths.append(cog.replace(".", "/") + ".py")
+    paths.extend(manifest.dependencies)
+    paths.extend(CORE_FILES)
+    return paths
+
+
+def is_path_in_bot_scope(file_path: Path, allowed_paths: list[str]) -> bool:
+    rel_path = file_path.relative_to(PROJECT_ROOT).as_posix()
+    for allowed in allowed_paths:
+        if allowed.endswith("/") and rel_path.startswith(allowed):
+            return True
+        if rel_path == allowed:
             return True
     return False
 
 
-def get_language_from_ext(filepath: Path) -> str:
-    """Map file extension to markdown language identifier for syntax highlighting."""
-    ext = filepath.suffix.lower()
-    mapping = {
-        '.py': 'python',
-        '.js': 'javascript',
-        '.html': 'html',
-        '.css': 'css',
-        '.scss': 'scss',
-        '.md': 'markdown',
-        '.json': 'json',
-        '.toml': 'toml',
-        '.yaml': 'yaml',
-        '.yml': 'yaml',
-        '.sh': 'bash',
-        '.xml': 'xml',
-        '.php': 'php',
-        '.go': 'go'
-    }
-    return mapping.get(ext, '')  # default to empty string if unknown
+def get_changed_files_since(git_ref: str) -> set[str]:
+    try:
+        if git_ref.lower() == "yesterday":
+            cmd = ["git", "log", "--since=24 hours ago", "--name-only", "--pretty=format:"]
+        else:
+            cmd = ["git", "diff", "--name-only", git_ref, "HEAD"]
+        res = subprocess.run(cmd, capture_output=True, text=True, cwd=PROJECT_ROOT, check=True)
+        changed = {line.strip() for line in res.stdout.splitlines() if line.strip()}
+
+        status_res = subprocess.run(
+            ["git", "status", "--porcelain"],
+            capture_output=True, text=True, cwd=PROJECT_ROOT, check=True
+        )
+        for line in status_res.stdout.splitlines():
+            if len(line) > 3:
+                path_part = line[3:].strip()
+                if " -> " in path_part:
+                    path_part = path_part.split(" -> ")[-1]
+                changed.add(path_part)
+        return changed
+    except subprocess.CalledProcessError as e:
+        err = e.stderr.strip() if e.stderr else str(e)
+        log(f"Error: Failed to resolve '--since {git_ref}': {err}")
+        sys.exit(1)
 
 
-def find_relevant_files(root: Path, checkpoint_mtime: float | None = None) -> list[Path]:
-    """
-    Walks the directory tree, applying include/exclude rules.
-    If checkpoint_mtime is provided, only includes files newer than it.
-    """
-    relevant_files = []
-    log(f"Scanning directory: {root}")
-    if checkpoint_mtime:
-        log(f"Filtering for files newer than: {datetime.fromtimestamp(checkpoint_mtime)}")
+def find_relevant_files(
+    all_repo_files: list[Path],
+    scope_dir: str | None = None,
+    bot_name: str | None = None,
+    changed_files: set[str] | None = None,
+) -> list[Path]:
+    if scope_dir:
+        scan_root = PROJECT_ROOT / scope_dir
+        if not scan_root.exists():
+            log(f"Error: Target directory {scan_root} does not exist.")
+            sys.exit(1)
+        scope_prefix = Path(scope_dir).as_posix().strip("/")
+    else:
+        scope_prefix = None
 
-    excluded_dir_paths = {root / d for d in EXCLUDED_DIRS}
+    allowed_paths = get_bot_allowed_paths(bot_name) if bot_name else None
+    if allowed_paths:
+        log(f"Scoping context strictly to bot profile: '{bot_name}'")
 
-    for current_dir, dirs, files in os.walk(root, topdown=True):
-        current_path = Path(current_dir)
+    relevant_files: list[Path] = []
+    for file_path in all_repo_files:
+        rel_path = file_path.relative_to(PROJECT_ROOT).as_posix()
+        if scope_prefix and rel_path != scope_prefix and not rel_path.startswith(scope_prefix + "/"):
+            continue
+        if not should_include(file_path.name):
+            continue
+        if allowed_paths and not is_path_in_bot_scope(file_path, allowed_paths):
+            continue
+        if changed_files is not None and rel_path not in changed_files:
+            continue
+        relevant_files.append(file_path)
 
-        # Pruning: Modify dirs IN-PLACE to prevent descending into excluded ones
-        dirs[:] = [d for d in dirs if not should_ignore(current_path / d, root)]
+    gen_path = PROJECT_ROOT / "generate_context.py"
+    if changed_files is None and gen_path.exists() and gen_path not in relevant_files:
+        relevant_files.append(gen_path)
 
-        for filename in files:
-            file_path = current_path / filename
-
-            # 1. Check global ignores
-            if should_ignore(file_path, root):
-                continue
-
-            # 2. Check if filename matches include patterns
-            if not should_include(filename):
-                continue
-
-            # 3. (If diff mode) Check modification time
-            if checkpoint_mtime:
-                try:
-                    file_mtime = file_path.stat().st_mtime
-                    if file_mtime <= checkpoint_mtime:
-                        continue
-                except OSError as e:
-                    log(f"Warning: Could not stat file {file_path}: {e}. Skipping.")
-                    continue
-
-            # If all checks pass, add it
-            relevant_files.append(file_path)
-
-    log(f"Found {len(relevant_files)} relevant files.")
     relevant_files.sort()
+
+    readme_path = PROJECT_ROOT / "README.md"
+    if readme_path in relevant_files:
+        relevant_files.remove(readme_path)
+        relevant_files.insert(0, readme_path)
+    elif readme_path.exists() and not scope_dir and changed_files is None:
+        relevant_files.insert(0, readme_path)
+
+    log(f"Found {len(relevant_files)} relevant project files.")
     return relevant_files
 
 
-def generate_header(mode: str, checkpoint_file: Path | None = None) -> str:
-    """Generates the header content for the output file."""
-    if mode == "diff":
-        if not checkpoint_file or not checkpoint_file.exists():
-            checkpoint_ts_str = "ERROR: Checkpoint file missing!"
+def get_markdown_lang(filename: str) -> str:
+    ext = Path(filename).suffix.lower()
+    mapping = {
+        ".py": "python",
+        ".pyi": "python",
+        ".md": "markdown",
+        ".txt": "text",
+        ".json": "json",
+        ".j2": "jinja",
+        ".yaml": "yaml",
+        ".yml": "yaml",
+        ".toml": "toml",
+        ".sh": "bash",
+        ".service": "ini",
+        ".ini": "ini",
+    }
+    if ext == ".env" or filename.startswith(".env"):
+        return "env"
+    return mapping.get(ext, "")
+
+
+def get_fence(content: str) -> str:
+    max_run = 0
+    for match in re.finditer(r"`+", content):
+        if len(match.group(0)) > max_run:
+            max_run = len(match.group(0))
+    return "`" * max(3, max_run + 1)
+
+
+def should_skip_content(filename: str, content: str) -> bool:
+    if filename in {"generate_context.py", "formatter.py"}:
+        return False
+    lower_content = content.lower()
+    patterns = ["client_secret", "refresh_token", "-----begin", "private_key"]
+    return any(p in lower_content for p in patterns)
+
+
+def build_ai_directive(
+    bot_name: str | None = None,
+    scope_dir: str | None = None,
+    since: str | None = None,
+) -> str:
+    scope_parts = []
+    if bot_name:
+        scope_parts.append(f"bot=`{bot_name}`")
+    if scope_dir:
+        scope_parts.append(f"dir=`{scope_dir}`")
+    if since:
+        scope_parts.append(f"since=`{since}`")
+    scope_desc = ", ".join(scope_parts) if scope_parts else "full repository"
+
+    return f"""# SYSTEM PROMPT & CONTEXT — ONM OPS BOTS
+
+SCOPE: {scope_desc} (generated `{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}` from `{PROJECT_ROOT.name}`).
+TARGET: This bundle contains the **ONM Ops Bots** infrastructure codebase (`generate_context.py`), NOT an organizational history Context Engine bundle (which Scribe compiles at runtime via `context_engine/`, `/onm-context`, or `/onm-scribe`) and NOT the external Hugo website repository (`open-neuromorphic.github.io` is only a remote PR target for `onm-content-ops`).
+
+STACK & ARCHITECTURE:
+- Runtime: Python 3 + `discord.py` 2.4.0 (`GroupCog`, `DynamicItem` interactive menus) + Pydantic v2 (`pydantic-settings`) + `aiohttp` + Jinja2 + `BeautifulSoup4`/`lxml` + `Pillow` + Google Workspace APIs + `pytest`.
+- Multi-bot suite (`core/manifest.py`, `core/bot_factory.py`):
+  - `onm-scribe` (`run_onm_scribe.py`): server analytics/reporting (`pipeline/reporting/`) + AI Context Engine (`context_engine/`, `pipeline/summarize/`).
+  - `onm-content-ops` (`run_onm_content_ops.py`): GitHub issues & Hugo website PR automation (`pipeline/pr_automation/`) + calendar/Discord event sync (`cogs/event_ops.py`).
+  - `onm-research` (`run_onm_research.py`): ONR arXiv scraper, voting/thread state machine, weekly digest & handoffs (`pipeline/onr/`, `services/arxiv.py`).
+- LLM routing (`services/llm.py`): local `llama.cpp` first (`http://127.0.0.1:8080`) with silent fallback to Gemini API; multimodal/vision requests route directly to Gemini.
+- External data dir (`config.LIBRARY_BASE_DIR`, default `~/Documents/onm-library`): `sources/`, `artifacts/`, `meta/` (`entity_glossary.json`, `threads_ledger.json`, `pending_review.json`), `cache/` (volatile), `state/` (persistent).
+
+RULES:
+1. **Token efficiency:** No decorative comment blocks (e.g., `# ---` or `// ---`). Keep comments dense and purposeful.
+2. **Complete files only:** Always output complete file contents — never truncated snippets, ellipses placeholders, or raw diffs.
+3. **Delivery format:**
+   - **Single-file edit:** One complete fenced code block with the relative filename immediately above (`**path/to/file.py**`).
+   - **Multi-file edits:** Provide a self-contained bash script using single-quoted heredocs (`cat <<'__OPS_FILE_EOF__' > path/to/file.py`) writing complete files (`mkdir -p` / `mv` / `cp` as needed) so changes apply cleanly from CLI and can be inspected via `git diff`.
+   - **Bulk data/config/state migrations:** Provide a Python 3 stdlib-compatible script (dry-run by default, `--apply` to write) so large refactors or `LIBRARY_BASE_DIR` data migrations run deterministically without manual edits.
+4. **Ops Bots conventions:**
+   - **Layer separation:** `cogs/` (Discord UI/slash commands) -> `pipeline/` (processing/logic) -> `services/` (external APIs & storage) -> `models/` (Pydantic schemas); Jinja2 prompts/reports live in `templates/` via `utils/template.py`.
+   - **Async discipline:** Never block the `discord.py` event loop with sync I/O (`requests`, `subprocess`, heavy file I/O, Google API client); wrap blocking work in `asyncio.to_thread(...)` or use `TypedStateStore.*_async` and `services/http.get_session()`.
+   - **Config, auth & Discord utils:** Read settings/paths from `config.py` (`bot_config.json` + `secrets/.env`); enforce permissions with `utils/checks.require_clearance(...)`; resolve channels via `utils/discord_utils.resolve_text_channel(...)`.
+   - **State vs. Cache & HITL:** Persistent state (`ONRState`, `MenuSession`) belongs in `services/state_store.py` (`STATE_DIR`); disposable payloads belong in `services/cache.py` (`CACHE_DIR`). AI summarization must propose updates to `meta/pending_review.json` and never silently mutate `threads_ledger.json`.
+   - **Manifest & UI limits:** Update `core/manifest.py` (`BOTS`/`CORE_FILES`) when adding/renaming cogs, entrypoints, or dependencies. Interactive menus (`utils/menu_framework.py`) must keep `MenuButton` `custom_id` <= 100 chars.
+5. **Verification & Commit:** Include concrete testing/verification steps (e.g., `pytest`, `python -m py_compile`, relevant `ops/` checks, `onm-bot.service` restart or `/onm-sync` if slash command signatures changed) plus any follow-up/TODOs, and end every response with a commit message stating **WHY** and **GOAL**.
+"""
+
+
+def build_directory_map(all_repo_files: list[Path]) -> str:
+    rel_paths = [p.relative_to(PROJECT_ROOT).as_posix() for p in all_repo_files]
+    return (
+        "## DIRECTORY MAP\n"
+        "> *Non-ignored files in the repository.*\n\n"
+        "```text\n"
+        + "\n".join(rel_paths)
+        + "\n```\n"
+    )
+
+
+def build_git_history_section() -> str:
+    lines = [
+        "## RECENT ACTIVITY LOG (Git History)",
+        "> *Last 10 commits in this repository for change context and regression awareness.*",
+        ""
+    ]
+    try:
+        fmt = "--pretty=format:---COMMIT---%n%cd | [%h] %s"
+        result = subprocess.run(
+            ["git", "log", "-n", "10", "--name-status", fmt, "--date=format:%Y-%m-%d %H:%M"],
+            capture_output=True, text=True, cwd=PROJECT_ROOT, check=True
+        )
+        if not result.stdout.strip():
+            lines.append("*No git history found.*")
         else:
-            checkpoint_mtime = checkpoint_file.stat().st_mtime
-            checkpoint_ts = datetime.fromtimestamp(checkpoint_mtime)
-            checkpoint_ts_str = checkpoint_ts.strftime('%Y-%m-%d %H:%M:%S %Z')
-
-        return f"""--- START OF PROJECT CONTEXT UPDATE for VisionInit Website ---
-
-This file contains ONLY the content of key files that have been MODIFIED since the last full context checkpoint was generated.
-
-**Checkpoint File:** {checkpoint_file.relative_to(PROJECT_ROOT) if checkpoint_file else 'N/A'}
-**Checkpoint Timestamp:** {checkpoint_ts_str}
-
-**Instructions for AI:**
-1.  **Analyze Structure:** Understand the Hugo project layout (config, content, layouts, assets, static structure).
-2.  **Primary Goal:** Use this information to answer questions about the website's implementation, structure, features, styling, configuration, and potential areas for improvement or troubleshooting.
-3.  Provide Code with focus toward with minimal commenting
-4.  dont include {{{{/* comments */}}}}, every time it confuses hugo and causes errors
-5.  If we are copying or moving files, provide the bash command to accomplish this
-6.  We don't need to make backups of files before big edits - there is sufficient rollback capability in dev environment
-7.  If response contains a code block, it is best to keep newlines around  ```  for maximum compatibility
-8.  Format code changes in a way that is most simple for an LLM (gemini, copilot) to integrate - this could be one single code block. It is not necessary to provide human instructions that highlight the specific lines being updated.
-9.  Always provide the full source output of files when providing code modifications.
-10. At the conclusion of a phase, share any testing or commit messages that should be applied.
---- MODIFIED FILE CONTENTS START ---
-"""
-    else:  # mode == "full"
-        return """--- START OF PROJECT CONTEXT for VisionInit Website (Full Checkpoint) ---
-
-This file contains the content of key configuration, source code, layout, and content files for the VisionInit Hugo website project (visioninit.dev). This serves as a full checkpoint.
-
-**Instructions for AI:**
-1.  **Analyze Structure:** Understand the Hugo project layout (config, content, layouts, assets, static structure).
-2.  **Focus on Code/Config:** Pay close attention to Hugo templates (.html), SCSS (.scss), JavaScript (.js), configuration files (.toml, .yaml, .json), Go module files (go.mod, go.sum), and Node config (package.json, package-lock.json).
-3.  **Understand Content:** Review markdown content files (.md) for site text and structure.
-4.  **Identify Customizations:** Note custom logic in layouts, partials, shortcodes, SCSS, and JS compared to standard Hugo/theme practices.
-5.  **Note Dependencies:** Identify key dependencies from go.mod/go.sum and package.json.
-6.  **Ignore Irrelevant Data:** Skip over binary data representations or verbose dependency code if accidentally included. Focus on the content provided below.
-7.  **Primary Goal:** Use this information to answer questions about the website's implementation, structure, features, styling, configuration, and potential areas for improvement or troubleshooting.
-8.  Provide Code with focus toward with minimal commenting and focus towards simplicity of copying and replacing within the IDE.
-9.  Files over 200 lines are targets for modular refactors
-10. Always provide the full source output of files when providing code modifications.
-11. At the conclusion of a phase, share any testing or commit messages that should be applied.
---- FILE CONTENTS START ---
-"""
+            for commit in result.stdout.strip().split("---COMMIT---"):
+                commit = commit.strip()
+                if not commit:
+                    continue
+                parts = commit.splitlines()
+                lines.append(f"**{parts[0]}**")
+                files_modified = [
+                    f"  - `{line.strip()}`"
+                    for line in parts[1:]
+                    if re.match(r"^[A-Z]\d*\s+(.+)", line.strip())
+                ]
+                if files_modified:
+                    lines.extend(files_modified)
+                lines.append("")
+    except Exception as e:
+        lines.append(f"*(Could not read git history: {e})*")
+    return "\n".join(lines)
 
 
-def generate_footer(mode: str) -> str:
-    """Generates the footer content."""
-    if mode == "diff":
-        return "\n--- END OF PROJECT CONTEXT UPDATE ---"
-    else:
-        return "\n--- END OF PROJECT CONTEXT ---"
-
-
-def create_context_file(mode: str):
-    """Main function to generate the context file based on the mode."""
+def create_context_file(
+    scope_dir: str | None = None,
+    bot_name: str | None = None,
+    since: str | None = None,
+    with_git_history: bool = False,
+    out_path: str | None = None,
+) -> None:
     log(f"Project Root: {PROJECT_ROOT}")
-    checkpoint_mtime = None
-    target_output_file = None
 
-    if mode == "full":
-        target_output_file = FULL_OUTPUT_FILE
-        log(f"Mode: Generating FULL context checkpoint -> {target_output_file.relative_to(PROJECT_ROOT)}")
-    elif mode == "diff":
-        target_output_file = DIFF_OUTPUT_FILE
-        log(f"Mode: Generating DIFF context based on {FULL_OUTPUT_FILE.relative_to(PROJECT_ROOT)} -> {target_output_file.relative_to(PROJECT_ROOT)}")
-        if not FULL_OUTPUT_FILE.exists():
-            log(f"Error: Checkpoint file '{FULL_OUTPUT_FILE}' not found.")
-            log("Please run with --full first to create the checkpoint.")
-            sys.exit(1)
-        try:
-            checkpoint_mtime = FULL_OUTPUT_FILE.stat().st_mtime
-        except OSError as e:
-            log(f"Error: Could not read checkpoint file timestamp {FULL_OUTPUT_FILE}: {e}")
-            sys.exit(1)
+    if out_path:
+        target_output_file = Path(out_path).resolve()
+    elif bot_name:
+        target_output_file = TMP_DIR / f"context-{bot_name}.md"
+    elif scope_dir:
+        slug = scope_dir.strip("/").replace("/", "_")
+        target_output_file = TMP_DIR / f"context-{slug}.md"
     else:
-        log(f"Error: Invalid mode '{mode}'")
-        sys.exit(1)
+        target_output_file = TMP_DIR / DEFAULT_OUTPUT_FILENAME
 
-    # Ensure output directory exists
     try:
-        TMP_DIR.mkdir(parents=True, exist_ok=True)
+        target_output_file.parent.mkdir(parents=True, exist_ok=True)
     except OSError as e:
-        log(f"Error: Could not create output directory {TMP_DIR}: {e}")
+        log(f"Error: Could not create output directory {target_output_file.parent}: {e}")
         sys.exit(1)
 
-    # Find the files
-    files_to_include = find_relevant_files(PROJECT_ROOT, checkpoint_mtime)
+    all_repo_files = walk_repo_files(PROJECT_ROOT, target_output_file)
+    changed_files = get_changed_files_since(since) if since else None
+    files_to_process = find_relevant_files(all_repo_files, scope_dir, bot_name, changed_files)
 
-    # Generate the content
-    log(f"Generating context file: {target_output_file.relative_to(PROJECT_ROOT)}")
-    header = generate_header(mode, FULL_OUTPUT_FILE if mode == "diff" else None)
-    footer = generate_footer(mode)
+    sections = [
+        build_ai_directive(bot_name=bot_name, scope_dir=scope_dir, since=since),
+        build_directory_map(all_repo_files),
+    ]
+    if with_git_history:
+        sections.append(build_git_history_section())
+
+    sections.append("## CODEBASE SOURCE FILES\n")
+
+    if not files_to_process:
+        sections.append("> *No files matched the current scope and filter parameters.*\n")
+    else:
+        for file_path in files_to_process:
+            relative_path = file_path.relative_to(PROJECT_ROOT).as_posix()
+            log(f"  Adding content of: {relative_path}")
+            lang = get_markdown_lang(file_path.name)
+            sections.append(f"**{relative_path}**")
+
+            try:
+                content = file_path.read_text(encoding="utf-8", errors="ignore")
+                if should_skip_content(file_path.name, content):
+                    log(f"Warning: Skipped {relative_path} due to suspicious secret patterns.")
+                    sections.append(f"> **SKIPPED `{relative_path}`: Suspicious secret patterns detected.**\n")
+                    continue
+
+                if ".env" in file_path.name:
+                    sections.append("> **WARNING: Config file (POTENTIAL SECRETS - HANDLE WITH CARE)**")
+
+                fence = get_fence(content)
+                body = content if content.endswith("\n") or not content else content + "\n"
+                sections.append(f"{fence}{lang}\n{body}{fence}\n")
+            except Exception as e:
+                log(f"Warning: Failed to read content from {relative_path}: {e}")
+                sections.append(f"> **FAILED TO READ/DECODE `{relative_path}`**\n")
+
+    sections.append("--- END OF PROJECT CONTEXT ---\n")
+    final_output = "\n".join(sections)
 
     try:
-        with open(target_output_file, "w", encoding="utf-8") as outfile:
-            outfile.write(header + "\n")
-
-            for file_path in files_to_include:
-                relative_path = file_path.relative_to(PROJECT_ROOT)
-                log(f"  Adding: {relative_path}")
-
-                lang = get_language_from_ext(file_path)
-
-                outfile.write(f"\n{relative_path.as_posix()}\n")
-                outfile.write(f"```{lang}\n")
-
-                try:
-                    # Read file content, ignore decoding errors for robustness
-                    content = file_path.read_text(encoding="utf-8", errors="ignore")
-                    # Ensure content ends with a newline to cleanly close the codeblock
-                    if content and not content.endswith('\n'):
-                        content += '\n'
-                    outfile.write(content)
-                except Exception as e:
-                    log(f"Warning: Failed to read content from {relative_path}: {e}")
-                    outfile.write(f"--- FAILED TO READ/DECODE {relative_path.as_posix()} ---\n")
-
-                outfile.write("```\n")
-
-            outfile.write(footer + "\n")
-
+        target_output_file.write_text(final_output, encoding="utf-8")
     except IOError as e:
         log(f"Error: Could not write to output file {target_output_file}: {e}")
         sys.exit(1)
 
-    file_size = target_output_file.stat().st_size
-    log(f"Successfully generated context file: {target_output_file.relative_to(PROJECT_ROOT)} ({file_size} bytes)")
+    size_bytes = target_output_file.stat().st_size
+    size_kb = size_bytes / 1024
+    est_tokens = len(final_output) // 4
+    try:
+        display_path = target_output_file.relative_to(PROJECT_ROOT).as_posix()
+    except ValueError:
+        display_path = str(target_output_file)
+    log(
+        f"Generated {display_path} "
+        f"({len(files_to_process)} files, {size_kb:.1f} KB, ~{est_tokens:,} est. tokens)"
+    )
 
-    if not files_to_include:
-        log("Warning: No files matched the criteria to be included in the output.")
-    elif file_size < 1000 and mode == 'full':
-        log("Warning: The generated full context file is very small. Please verify contents.")
 
-
-def main():
-    """Parses command line arguments and runs the script."""
+def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Generate a context file with project source code for AI analysis.",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=f"""
-Examples:
-  Generate a full context checkpoint:
-    {sys.argv[0]} --full
-
-  Generate a context file with changes since the last full checkpoint:
-    {sys.argv[0]} --diff
-"""
+        description="Generate an economical AI context bundle for developing the ONM Ops Bots infrastructure."
     )
-    group = parser.add_mutually_exclusive_group(required=True)
-    group.add_argument(
-        "-f", "--full",
-        action="store_const",
-        const="full",
-        dest="mode",
-        help=f"Generate the full project context checkpoint ({FULL_OUTPUT_FILE.relative_to(PROJECT_ROOT)})."
+    parser.add_argument("--dir", type=str, default=None, help="Scope context generation to a specific subdirectory.")
+    parser.add_argument(
+        "--bot",
+        type=str,
+        default=None,
+        choices=sorted(BOTS.keys()),
+        help="Scope context to a specific bot defined in core/manifest.py.",
     )
-    group.add_argument(
-        "-d", "--diff",
-        action="store_const",
-        const="diff",
-        dest="mode",
-        help=f"Generate context with files modified since the last full checkpoint ({DIFF_OUTPUT_FILE.relative_to(PROJECT_ROOT)})."
-    )
-
+    parser.add_argument("--since", type=str, default=None, help="Only bundle files changed since a git ref or 'yesterday'.")
+    parser.add_argument("--with-git-history", action="store_true", help="Include the last 10 git commits in the bundle.")
+    parser.add_argument("--out", type=str, default=None, help="Optional custom output file path.")
     args = parser.parse_args()
-    create_context_file(args.mode)
+
+    create_context_file(
+        scope_dir=args.dir,
+        bot_name=args.bot,
+        since=args.since,
+        with_git_history=args.with_git_history,
+        out_path=args.out,
+    )
 
 
 if __name__ == "__main__":
