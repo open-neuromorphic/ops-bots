@@ -1,28 +1,33 @@
-import discord
-from discord.ext import commands, tasks
-from discord import app_commands
-import logging
-import urllib.parse
-import re
 import asyncio
-from datetime import datetime, timezone, timedelta, time as dt_time
+import logging
+import re
+import urllib.parse
+from datetime import datetime, timedelta, timezone, time as dt_time
 from zoneinfo import ZoneInfo
 
-import config
-from utils.checks import require_clearance, _has_permission
-from utils.discord_utils import send_report, report_error, text_to_file, resolve_text_channel, channel_matches
-from services.cache import get as cache_get, put as cache_put
+import discord
+from discord import app_commands
+from discord.ext import commands, tasks
 
+import config
 from models.onr import ArxivPaper, ONRState
-from pipeline.onr.scraper import fetch_and_filter_new_papers
 from pipeline.onr.handoff import generate_engagement_report
-from pipeline.onr.weekly_digest import build_weekly_top_papers_export
 from pipeline.onr.orchestrator import (
-    onr_stats_store, onr_papers_store,
-    post_paper_to_channel, open_active_thread, run_sync_pipeline,
-    build_paper_embed, resolve_discussion_channel,
-    get_license_display, OPEN_ACCESS_POLICY_MSG
+    OPEN_ACCESS_POLICY_MSG,
+    build_paper_embed,
+    get_license_display,
+    onr_papers_store,
+    onr_stats_store,
+    open_active_thread,
+    post_paper_to_channel,
+    resolve_discussion_channel,
+    run_sync_pipeline,
 )
+from pipeline.onr.scraper import fetch_and_filter_new_papers
+from pipeline.onr.weekly_digest import build_weekly_top_papers_export
+from services.cache import get as cache_get, put as cache_put
+from utils.checks import _has_permission, require_clearance
+from utils.discord_utils import channel_matches, report_error, resolve_text_channel, send_report, text_to_file
 
 logger = logging.getLogger(__name__)
 
@@ -39,7 +44,7 @@ def _get_poll_time() -> dt_time:
 
 
 class ManualSubmissionView(discord.ui.View):
-    def __init__(self, cog):
+    def __init__(self, cog=None):
         super().__init__(timeout=None)
         self.cog = cog
 
@@ -54,12 +59,14 @@ class ManualSubmissionView(discord.ui.View):
         state = await onr_stats_store.get_async(arxiv_id)
         if state and state.status != "submitted":
             return await interaction.response.send_message(
-                f"⚠️ This paper has already been processed (Current status: `{state.status}`).", ephemeral=True)
+                f"⚠️ This paper has already been processed (Current status: `{state.status}`).", ephemeral=True
+            )
 
         paper = await onr_papers_store.get_async(arxiv_id)
         if not paper:
-            return await interaction.response.send_message("❌ Paper data not found in cache. It may have been purged.",
-                                                           ephemeral=True)
+            return await interaction.response.send_message(
+                "❌ Paper data not found in cache. It may have been purged.", ephemeral=True
+            )
 
         guild = interaction.guild
         channel = resolve_text_channel(guild, config.ONR_RESEARCH_CHANNEL)
@@ -68,9 +75,11 @@ class ManualSubmissionView(discord.ui.View):
 
         await post_paper_to_channel(channel, paper)
 
-        for child in self.children: child.disabled = True
+        for child in self.children:
+            child.disabled = True
         await interaction.response.edit_message(
-            content=f"✅ Approved and posted to <#{channel.id}> by {interaction.user.mention}.", view=self)
+            content=f"✅ Approved and posted to <#{channel.id}> by {interaction.user.mention}.", view=self
+        )
 
     @discord.ui.button(label="Reject", style=discord.ButtonStyle.red, custom_id="onr_manual_reject")
     async def reject(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -84,8 +93,98 @@ class ManualSubmissionView(discord.ui.View):
                 state.status = "rejected"
                 await onr_stats_store.put_async(arxiv_id, state)
 
-        for child in self.children: child.disabled = True
+        for child in self.children:
+            child.disabled = True
         await interaction.response.edit_message(content=f"❌ Rejected by {interaction.user.mention}.", view=self)
+
+
+async def submit_arxiv_for_qa(
+    guild: discord.Guild | None,
+    user: discord.abc.User,
+    arxiv_url: str,
+) -> tuple[bool, str, ONRState | None]:
+    if "arxiv.org/abs/" not in arxiv_url:
+        return False, "❌ Please provide a valid `arxiv.org/abs/` URL.", None
+
+    arxiv_id = arxiv_url.split("/abs/")[-1].split("v")[0]
+    if not ARXIV_ID_REGEX.match(arxiv_id):
+        return False, "❌ The extracted ArXiv ID is invalid.", None
+
+    guild_id = guild.id if guild else config.DISCORD_GUILD_ID
+    state = await onr_stats_store.get_async(arxiv_id)
+    if state:
+        if state.status in ["submitted", "rejected"]:
+            chan = resolve_text_channel(guild, config.ONR_REVIEWERS_CHANNEL)
+        else:
+            chan = resolve_text_channel(guild, config.ONR_RESEARCH_CHANNEL)
+
+        channel_id = chan.id if chan else 0
+        msg_link = f"https://discord.com/channels/{guild_id}/{channel_id}/{state.message_id}"
+        thread_link = f"https://discord.com/channels/{guild_id}/{state.thread_id}" if state.thread_id else None
+
+        if state.status == "submitted":
+            return False, f"⏳ This paper has already been submitted and is currently awaiting QA review here:\n{msg_link}", state
+        if state.status == "rejected":
+            return False, f"❌ This paper was previously submitted but was rejected by the QA team.\nQA Thread: {msg_link}", state
+        if state.status == "proposed":
+            return False, f"⚠️ This paper has already been approved and is awaiting discussion in the community feed here:\n{msg_link}", state
+        if state.status == "active":
+            return False, f"💬 This paper is currently being discussed here:\n{thread_link}", state
+        if state.status == "completed":
+            return False, f"✅ This paper was already discussed and logged for the registry. You can read the archived thread here:\n{thread_link}", state
+        if state.status == "expired":
+            return False, f"⌛ This paper was previously submitted but no discussion thread was opened.\nOriginal post: {msg_link}", state
+
+    papers = await fetch_and_filter_new_papers(id_list=arxiv_id)
+    if not papers:
+        paper_data = await onr_papers_store.get_async(arxiv_id)
+        if paper_data and not paper_data.is_open_license:
+            from services.arxiv import format_license_uri
+            return (
+                False,
+                f"{OPEN_ACCESS_POLICY_MSG}\n\n*Detected License:* `{format_license_uri(paper_data.license)}`",
+                None,
+            )
+        return False, "❌ Paper not found on arXiv or failed to process.", None
+
+    paper = papers[0]
+    paper.submitted_by = user.name
+
+    rev_channel = resolve_text_channel(guild, config.ONR_REVIEWERS_CHANNEL)
+    if not rev_channel:
+        return False, "❌ Reviewer channel not found.", None
+
+    embed = discord.Embed(
+        title=f"Manual Submission: {paper.title}",
+        url=paper.url,
+        description=f"**Abstract:**\n{paper.summary[:1500]}...\n\n**Submitted by:** {user.mention}",
+        color=discord.Color.orange(),
+    )
+    authors_val = ", ".join(paper.authors) if paper.authors else "Unknown"
+    if len(authors_val) > 1024:
+        authors_val = authors_val[:1020] + "..."
+    embed.add_field(name="Authors", value=authors_val, inline=False)
+    embed.add_field(name="License", value=get_license_display(paper.license, paper.is_open_license), inline=True)
+    embed.set_footer(text=f"ArXiv ID: {paper.arxiv_id}")
+
+    view = ManualSubmissionView()
+    qa_msg = await rev_channel.send(
+        content="🚨 **New Manual Paper Submission** requires approval:", embed=embed, view=view
+    )
+
+    new_state = ONRState(
+        arxiv_id=paper.arxiv_id,
+        status="submitted",
+        message_id=qa_msg.id,
+        proposed_at=datetime.now(timezone.utc).isoformat(),
+    )
+    await onr_stats_store.put_async(paper.arxiv_id, new_state)
+    qa_link = f"https://discord.com/channels/{guild_id}/{rev_channel.id}/{qa_msg.id}"
+    return (
+        True,
+        f"✅ Submitted **{paper.title}** to the QA team for review! ([View QA Post](<{qa_link}>))",
+        new_state,
+    )
 
 
 class ONRResearchCog(commands.GroupCog, group_name="onr", group_description="ONR Community Paper Listener"):
@@ -152,12 +251,14 @@ class ONRResearchCog(commands.GroupCog, group_name="onr", group_description="ONR
 
     @app_commands.command(name="recent", description="List the most recent open-source papers matching the ONR query.")
     @app_commands.describe(limit="Number of open papers to show (1-10)", ephemeral="Hide from others? (default: True)")
-    async def recent_papers(self, interaction: discord.Interaction, limit: app_commands.Range[int, 1, 10] = 5,
-                            ephemeral: bool = True):
+    async def recent_papers(
+        self, interaction: discord.Interaction, limit: app_commands.Range[int, 1, 10] = 5, ephemeral: bool = True
+    ):
         await interaction.response.send_message("🔍 Scanning recent arXiv publications...", ephemeral=ephemeral)
         try:
-            papers = await fetch_and_filter_new_papers(query=config.ARXIV_CURRENT_QUERY, max_results=30,
-                                                       skip_cached=False, save_to_cache=False)
+            papers = await fetch_and_filter_new_papers(
+                query=config.ARXIV_CURRENT_QUERY, max_results=30, skip_cached=False, save_to_cache=False
+            )
             open_papers = papers[:limit]
             if not open_papers:
                 return await interaction.edit_original_response(content="❌ No recent open-source papers found.")
@@ -172,7 +273,8 @@ class ONRResearchCog(commands.GroupCog, group_name="onr", group_description="ONR
                     f"**License:** {get_license_display(p.license, p.is_open_license)}\n"
                     f"[View on arXiv]({p.url})"
                 )
-                if p.pdf_url: desc += f" | [View PDF]({p.pdf_url})"
+                if p.pdf_url:
+                    desc += f" | [View PDF]({p.pdf_url})"
                 embed.add_field(name=p.title, value=desc, inline=False)
 
             await interaction.edit_original_response(content="✅ Found recent open papers:", embed=embed)
@@ -183,8 +285,7 @@ class ONRResearchCog(commands.GroupCog, group_name="onr", group_description="ONR
     @require_clearance("ec_admin", guild_only=True)
     async def sync_arxiv(self, interaction: discord.Interaction):
         try:
-            await interaction.response.send_message("⚙️ Starting manual ONR sync... This may take a minute.",
-                                                    ephemeral=True)
+            await interaction.response.send_message("⚙️ Starting manual ONR sync... This may take a minute.", ephemeral=True)
             posted, updated = await run_sync_pipeline(self.bot)
             await interaction.edit_original_response(
                 content=f"✅ Sync complete!\n- **{posted}** new papers posted.\n- **{updated}** active states processed."
@@ -210,26 +311,34 @@ class ONRResearchCog(commands.GroupCog, group_name="onr", group_description="ONR
                     except Exception:
                         paper = None
                 if not paper:
-                    papers = await fetch_and_filter_new_papers(query=config.ARXIV_CURRENT_QUERY, max_results=15,
-                                                               skip_cached=False, save_to_cache=False)
-                    if not papers: return await interaction.edit_original_response(
-                        content="❌ No open papers found matching the query.")
+                    papers = await fetch_and_filter_new_papers(
+                        query=config.ARXIV_CURRENT_QUERY, max_results=15, skip_cached=False, save_to_cache=False
+                    )
+                    if not papers:
+                        return await interaction.edit_original_response(content="❌ No open papers found matching the query.")
                     paper = papers[0]
                     await asyncio.to_thread(cache_put, "latest_paper.json", paper.model_dump_json(indent=2), "researchbot")
             else:
                 paper = await onr_papers_store.get_async(arxiv_id)
                 if not paper:
                     raw_papers = await fetch_arxiv_feed(id_list=arxiv_id)
-                    if not raw_papers: return await interaction.edit_original_response(
-                        content="❌ Paper not found on arXiv.")
+                    if not raw_papers:
+                        return await interaction.edit_original_response(content="❌ Paper not found on arXiv.")
                     raw = raw_papers[0]
                     scraped_id = raw["arxiv_id"]
                     license_uri = await scrape_paper_license(scraped_id)
                     is_open = verify_open_license(license_uri)
                     paper = ArxivPaper(
-                        arxiv_id=scraped_id, title=raw["title"], summary=raw["summary"], authors=raw["authors"],
-                        published_date=raw["published_date"], url=raw["url"], pdf_url=raw["pdf_url"],
-                        license=license_uri or "unknown", is_open_license=is_open, submitted_by="manual_get"
+                        arxiv_id=scraped_id,
+                        title=raw["title"],
+                        summary=raw["summary"],
+                        authors=raw["authors"],
+                        published_date=raw["published_date"],
+                        url=raw["url"],
+                        pdf_url=raw["pdf_url"],
+                        license=license_uri or "unknown",
+                        is_open_license=is_open,
+                        submitted_by="manual_get",
                     )
 
             if arxiv_id and not paper.is_open_license:
@@ -244,8 +353,7 @@ class ONRResearchCog(commands.GroupCog, group_name="onr", group_description="ONR
         except Exception as e:
             await report_error(interaction, e, "Failed to fetch paper for testing")
 
-    @app_commands.command(name="debug",
-                          description="View the API query URL being used to poll arXiv and current store counts.")
+    @app_commands.command(name="debug", description="View the API query URL being used to poll arXiv and current store counts.")
     async def debug(self, interaction: discord.Interaction):
         encoded_query = urllib.parse.quote(config.ARXIV_CURRENT_QUERY)
         url = f"{config.ARXIV_BASE_URL}?search_query={encoded_query}&{config.ARXIV_CURRENT_FLAGS}&max_results=50"
@@ -262,12 +370,14 @@ class ONRResearchCog(commands.GroupCog, group_name="onr", group_description="ONR
         )
         await interaction.response.send_message(msg, ephemeral=True)
 
-    @app_commands.command(name="weekly-json",
-                          description="DM a debug JSON dump of the past week's top ONR papers for local dev/testing.")
+    @app_commands.command(
+        name="weekly-json",
+        description="DM a debug JSON dump of the past week's top ONR papers for local dev/testing.",
+    )
     @app_commands.describe(
         days="Lookback window in days (1-30, default: 7)",
         limit="Number of top-voted papers to include (1-25, default: 5)",
-        recipient="Optional member to DM instead of yourself (requires admin/technical clearance)"
+        recipient="Optional member to DM instead of yourself (requires admin/technical clearance)",
     )
     @app_commands.guild_only()
     async def weekly_json(
@@ -336,91 +446,8 @@ class ONRResearchCog(commands.GroupCog, group_name="onr", group_description="ONR
 
     async def process_manual_submission(self, interaction: discord.Interaction, arxiv_url: str):
         try:
-            if "arxiv.org/abs/" not in arxiv_url:
-                return await interaction.edit_original_response(
-                    content="❌ Please provide a valid `arxiv.org/abs/` URL.")
-
-            arxiv_id = arxiv_url.split("/abs/")[-1].split("v")[0]
-
-            if not ARXIV_ID_REGEX.match(arxiv_id):
-                return await interaction.edit_original_response(content="❌ The extracted ArXiv ID is invalid.")
-
-            state = await onr_stats_store.get_async(arxiv_id)
-
-            if state:
-                guild_id = config.DISCORD_GUILD_ID
-                if state.status in ["submitted", "rejected"]:
-                    chan = resolve_text_channel(interaction.guild, config.ONR_REVIEWERS_CHANNEL)
-                else:
-                    chan = resolve_text_channel(interaction.guild, config.ONR_RESEARCH_CHANNEL)
-
-                channel_id = chan.id if chan else 0
-                msg_link = f"https://discord.com/channels/{guild_id}/{channel_id}/{state.message_id}"
-                thread_link = f"https://discord.com/channels/{guild_id}/{state.thread_id}" if state.thread_id else None
-
-                if state.status == "submitted":
-                    return await interaction.edit_original_response(
-                        content=f"⏳ This paper has already been submitted and is currently awaiting QA review here:\n{msg_link}")
-                elif state.status == "rejected":
-                    return await interaction.edit_original_response(
-                        content=f"❌ This paper was previously submitted but was rejected by the QA team.\nQA Thread: {msg_link}")
-                elif state.status == "proposed":
-                    return await interaction.edit_original_response(
-                        content=f"⚠️ This paper has already been approved and is awaiting discussion in the community feed here:\n{msg_link}")
-                elif state.status == "active":
-                    return await interaction.edit_original_response(
-                        content=f"💬 This paper is currently being discussed here:\n{thread_link}")
-                elif state.status == "completed":
-                    return await interaction.edit_original_response(
-                        content=f"✅ This paper was already discussed and logged for the registry. You can read the archived thread here:\n{thread_link}")
-                elif state.status == "expired":
-                    return await interaction.edit_original_response(
-                        content=f"⌛ This paper was previously submitted but no discussion thread was opened.\nOriginal post: {msg_link}")
-
-            papers = await fetch_and_filter_new_papers(id_list=arxiv_id)
-            if not papers:
-                paper_data = await onr_papers_store.get_async(arxiv_id)
-                if paper_data and not paper_data.is_open_license:
-                    from services.arxiv import format_license_uri
-                    return await interaction.edit_original_response(
-                        content=f"{OPEN_ACCESS_POLICY_MSG}\n\n*Detected License:* `{format_license_uri(paper_data.license)}`"
-                    )
-                return await interaction.edit_original_response(
-                    content="❌ Paper not found on arXiv or failed to process.")
-
-            paper = papers[0]
-            paper.submitted_by = interaction.user.name
-
-            guild = interaction.guild
-            rev_channel = resolve_text_channel(guild, config.ONR_REVIEWERS_CHANNEL)
-            if not rev_channel:
-                return await interaction.edit_original_response(content="❌ Reviewer channel not found.")
-
-            embed = discord.Embed(
-                title=f"Manual Submission: {paper.title}", url=paper.url,
-                description=f"**Abstract:**\n{paper.summary[:1500]}...\n\n**Submitted by:** {interaction.user.mention}",
-                color=discord.Color.orange()
-            )
-            authors_val = ", ".join(paper.authors) if paper.authors else "Unknown"
-            if len(authors_val) > 1024:
-                authors_val = authors_val[:1020] + "..."
-            embed.add_field(name="Authors", value=authors_val, inline=False)
-            embed.add_field(name="License", value=get_license_display(paper.license, paper.is_open_license),
-                            inline=True)
-            embed.set_footer(text=f"ArXiv ID: {paper.arxiv_id}")
-
-            view = ManualSubmissionView(self)
-            qa_msg = await rev_channel.send(content="🚨 **New Manual Paper Submission** requires approval:", embed=embed,
-                                            view=view)
-
-            new_state = ONRState(
-                arxiv_id=paper.arxiv_id, status="submitted",
-                message_id=qa_msg.id, proposed_at=datetime.now(timezone.utc).isoformat()
-            )
-            await onr_stats_store.put_async(paper.arxiv_id, new_state)
-
-            await interaction.edit_original_response(
-                content=f"✅ Successfully submitted **{paper.title}** to the QA team for review! If approved, it will be posted to the community feed.")
+            _, msg, _ = await submit_arxiv_for_qa(interaction.guild, interaction.user, arxiv_url)
+            await interaction.edit_original_response(content=msg)
         except Exception as e:
             logger.error(f"Failed to submit paper: {e}")
             await interaction.edit_original_response(content=f"❌ Failed to submit paper: {e}")
@@ -438,9 +465,10 @@ class ONRResearchCog(commands.GroupCog, group_name="onr", group_description="ONR
             papers_dict = {}
 
             for state in all_states:
-                if state.arxiv_id == "latest_paper": continue
+                if state.arxiv_id == "latest_paper":
+                    continue
                 dt_str = state.thread_created_at or state.proposed_at
-                updated_dt = datetime.fromisoformat(dt_str.replace('Z', '+00:00'))
+                updated_dt = datetime.fromisoformat(dt_str.replace("Z", "+00:00"))
 
                 if updated_dt >= cutoff:
                     active_stats.append(state)
