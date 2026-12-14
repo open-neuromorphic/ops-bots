@@ -19,7 +19,8 @@ from pipeline.onr.weekly_digest import build_weekly_top_papers_export
 from pipeline.onr.orchestrator import (
     onr_stats_store, onr_papers_store,
     post_paper_to_channel, open_active_thread, run_sync_pipeline,
-    format_date_with_days_ago, get_license_display, OPEN_ACCESS_POLICY_MSG
+    build_paper_embed, resolve_discussion_channel,
+    get_license_display, OPEN_ACCESS_POLICY_MSG
 )
 
 logger = logging.getLogger(__name__)
@@ -109,25 +110,43 @@ class ONRResearchCog(commands.GroupCog, group_name="onr", group_description="ONR
 
     @commands.Cog.listener()
     async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent):
-        if str(payload.emoji) != "🔥": return
-        if payload.user_id == self.bot.user.id: return
+        emoji_str = str(payload.emoji)
+        if emoji_str not in ("🔥", "💬"):
+            return
+        if payload.user_id == self.bot.user.id:
+            return
 
         guild = self.bot.get_guild(config.DISCORD_GUILD_ID)
-        if not guild: return
+        if not guild:
+            return
         channel = guild.get_channel(payload.channel_id)
-        if not channel or not channel_matches(channel, config.ONR_RESEARCH_CHANNEL): return
+        if not channel or not channel_matches(channel, config.ONR_RESEARCH_CHANNEL):
+            return
 
         all_states = await onr_stats_store.list_all_async()
         for state in all_states:
-            if state.arxiv_id == "latest_paper": continue
-            if state.message_id == payload.message_id and state.status == "proposed":
+            if state.arxiv_id == "latest_paper":
+                continue
+            if state.message_id == payload.message_id:
                 try:
                     msg = await channel.fetch_message(payload.message_id)
-                    fires = next((r.count - (1 if r.me else 0) for r in msg.reactions if str(r.emoji) == "🔥"), 0)
-                    if fires >= config.ONR_THRESHOLD_UPVOTES:
+                    fires = max(0, next((r.count - (1 if r.me else 0) for r in msg.reactions if str(r.emoji) == "🔥"), 0))
+                    if emoji_str == "🔥":
+                        if state.status in ("proposed", "active") and fires != state.thumbs_up:
+                            state.thumbs_up = fires
+                            await onr_stats_store.put_async(state.arxiv_id, state)
+                    elif emoji_str == "💬" and state.status == "proposed":
+                        opener = payload.member or guild.get_member(payload.user_id) or self.bot.get_user(payload.user_id)
+                        if opener is None:
+                            try:
+                                opener = await guild.fetch_member(payload.user_id)
+                            except (discord.NotFound, discord.HTTPException):
+                                opener = None
+                        if opener and opener.bot:
+                            return
                         paper = await onr_papers_store.get_async(state.arxiv_id)
                         if paper:
-                            await open_active_thread(state, msg, paper, fires)
+                            await open_active_thread(state, msg, paper, fires, opener=opener)
                 except Exception as e:
                     logger.debug(f"Error checking reaction against state {state.arxiv_id}: {e}")
                 break
@@ -144,6 +163,7 @@ class ONRResearchCog(commands.GroupCog, group_name="onr", group_description="ONR
             if not open_papers:
                 return await interaction.edit_original_response(content="❌ No recent open-source papers found.")
 
+            from pipeline.onr.orchestrator import format_date_with_days_ago
             embed = discord.Embed(title="Recent Open-Source Papers", color=discord.Color.blue())
             for p in open_papers:
                 authors = ", ".join(p.authors)
@@ -213,20 +233,8 @@ class ONRResearchCog(commands.GroupCog, group_name="onr", group_description="ONR
                     content=f"{OPEN_ACCESS_POLICY_MSG}\n\n*Detected License:* `{format_license_uri(paper.license)}`"
                 )
 
-            embed = discord.Embed(
-                title=paper.title, url=paper.url,
-                description=f"**Abstract:**\n{paper.summary[:2000]}\n\n*React with {config.ONR_THRESHOLD_UPVOTES} 🔥 to open a {config.ONR_DISCUSSION_HOURS}-hour community discussion thread!*",
-                color=discord.Color.teal()
-            )
-            authors_val = ", ".join(paper.authors) if paper.authors else "Unknown"
-            if len(authors_val) > 1024:
-                authors_val = authors_val[:1020] + "..."
-            embed.add_field(name="Authors", value=authors_val, inline=False)
-            embed.add_field(name="Published", value=format_date_with_days_ago(paper.published_date), inline=True)
-            embed.add_field(name="License", value=get_license_display(paper.license, paper.is_open_license),
-                            inline=True)
-            if paper.pdf_url: embed.add_field(name="PDF", value=f"[View PDF]({paper.pdf_url})", inline=True)
-            embed.set_footer(text=f"ArXiv ID: {paper.arxiv_id}")
+            discussion_chan = resolve_discussion_channel(interaction.guild)
+            embed = build_paper_embed(paper, discussion_channel=discussion_chan, include_instructions=True)
             await interaction.edit_original_response(content="✅ **Paper formatting preview:**", embed=embed)
         except Exception as e:
             await report_error(interaction, e, "Failed to fetch paper for testing")
@@ -354,7 +362,7 @@ class ONRResearchCog(commands.GroupCog, group_name="onr", group_description="ONR
                         content=f"❌ This paper was previously submitted but was rejected by the QA team.\nQA Thread: {msg_link}")
                 elif state.status == "proposed":
                     return await interaction.edit_original_response(
-                        content=f"⚠️ This paper has already been approved and is awaiting votes in the community feed here:\n{msg_link}")
+                        content=f"⚠️ This paper has already been approved and is awaiting discussion in the community feed here:\n{msg_link}")
                 elif state.status == "active":
                     return await interaction.edit_original_response(
                         content=f"💬 This paper is currently being discussed here:\n{thread_link}")
@@ -363,7 +371,7 @@ class ONRResearchCog(commands.GroupCog, group_name="onr", group_description="ONR
                         content=f"✅ This paper was already discussed and logged for the registry. You can read the archived thread here:\n{thread_link}")
                 elif state.status == "expired":
                     return await interaction.edit_original_response(
-                        content=f"⌛ This paper was previously submitted but did not reach the engagement threshold to open a thread.\nOriginal post: {msg_link}")
+                        content=f"⌛ This paper was previously submitted but no discussion thread was opened.\nOriginal post: {msg_link}")
 
             papers = await fetch_and_filter_new_papers(id_list=arxiv_id)
             if not papers:

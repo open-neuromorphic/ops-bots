@@ -34,12 +34,13 @@
   },
   "onr_research": {
     "target_channel": 333333333333333333,
+    "discussion_channel": 777777777777777777,
     "reviewers_channel": 444444444444444444,
     "general_channel": 666666666666666666,
-    "digest_channels": [333333333333333333, 555555555555555555],
-    "threshold_upvotes": 2,
-    "poll_interval_hours": 24,
-    "discussion_duration_hours": 24,
+    "digest_channels": [],
+    "poll_time": "13:00",
+    "poll_timezone": "America/Los_Angeles",
+    "discussion_duration_hours": 168,
     "proposal_expiration_days": 7,
     "arxiv_query": "all:neuromorphic OR all:\"spiking neural network\" OR all:\"event-based vision\"",
     "arxiv_flags": "sortBy=submittedDate&sortOrder=descending"

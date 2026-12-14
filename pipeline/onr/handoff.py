@@ -100,7 +100,7 @@ def generate_engagement_report(active_states: list[ONRState], papers: dict[str, 
 
     lines = [
         f"# ONR Alpha Engagement Report (Last {days} Days)",
-        f"Thresholds: 👍 {config.ONR_THRESHOLD_UPVOTES} (Triggers 24h timer)\n"
+        f"Trigger: 💬 (1 reaction opens {config.ONR_DISCUSSION_HOURS}h thread) | Hype: 🔥\n"
     ]
 
     if not sorted_stats:
@@ -112,7 +112,7 @@ def generate_engagement_report(active_states: list[ONRState], papers: dict[str, 
         title = paper.title if paper else "Unknown Title"
         lines.append(f"### {title[:80]}...")
         lines.append(f"**ID:** {stat.arxiv_id} | **Status:** {stat.status.upper()}")
-        lines.append(f"**Engagement:** 👍 {stat.thumbs_up} | 💬 {stat.thread_messages}")
+        lines.append(f"**Engagement:** 🔥 {stat.thumbs_up} | 💬 {stat.thread_messages}")
         lines.append(f"**License:** {paper.license if paper else 'Unknown'}")
         lines.append("---")
 
