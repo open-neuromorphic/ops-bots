@@ -1,6 +1,7 @@
 [Unit]
 Description=ONM Discord Bot
 After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple
@@ -8,6 +9,7 @@ WorkingDirectory=/home/iguana/Projects/discord-bot
 ExecStart=/home/iguana/Projects/discord-bot/.venv/bin/python3 /home/iguana/Projects/discord-bot/ops/tray_app.py
 Restart=always
 RestartSec=5
+TimeoutStopSec=15
 Environment=PYTHONUNBUFFERED=1
 Environment=DISPLAY=:0
 Environment=PYTHONPATH=/home/iguana/Projects/discord-bot

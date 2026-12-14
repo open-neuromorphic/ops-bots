@@ -1,18 +1,20 @@
+import argparse
 import os
-import sys
-import subprocess
-import threading
-import signal
-import time
-import tempfile
 import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from dotenv import load_dotenv
 from PIL import Image, ImageDraw
 
-from ops.process_manager import ProcessSupervisor
-from core.manifest import BOTS
 import config
+from core.manifest import BOTS
+from ops.process_manager import ProcessSupervisor
 
-system_packages = '/usr/lib/python3/dist-packages'
+system_packages = "/usr/lib/python3/dist-packages"
 if os.path.exists(system_packages) and system_packages not in sys.path:
     sys.path.append(system_packages)
 
@@ -25,28 +27,39 @@ try:
 except ValueError:
     gi.require_version("AppIndicator3", "0.1")
     from gi.repository import AppIndicator3
-from gi.repository import Gtk, GLib
+from gi.repository import GLib, Gtk
 
 TRAY_PID_FILE = ".tray.pid"
 
 LLAMA_SERVER_CMD = [
     os.path.expanduser(config.LLAMA_SERVER_BIN),
-    "-m", os.path.expanduser(config.LLAMA_MODEL_PATH),
-    "-ngl", "99",
-    "-fa", "on",
-    "--port", "8080",
-    "-c", "120000",
-    "-ctk", "q8_0",
-    "-ctv", "q8_0",
-    "--reasoning", "off"
+    "-m",
+    os.path.expanduser(config.LLAMA_MODEL_PATH),
+    "-ngl",
+    "99",
+    "-fa",
+    "on",
+    "--port",
+    "8080",
+    "-c",
+    "120000",
+    "-ctk",
+    "q8_0",
+    "-ctv",
+    "q8_0",
+    "--reasoning",
+    "off",
 ]
 
 
 class BotTrayApp:
-    def __init__(self):
+    def __init__(self, autostart: bool = True):
         self.llama_process = None
         self.icon_dir = os.path.join(tempfile.gettempdir(), "onm_bot_icons")
+        self._shutting_down = False
+        self.autostart = autostart and os.getenv("ONM_TRAY_NO_AUTOSTART", "").lower() not in ("1", "true", "yes")
 
+        load_dotenv(os.path.join("secrets", ".env"))
         os.makedirs("logs", exist_ok=True)
 
         self._write_tray_pid()
@@ -56,7 +69,7 @@ class BotTrayApp:
         self.indicator = AppIndicator3.Indicator.new(
             "onm_bot_tray",
             "bot_off_ai_off",
-            AppIndicator3.IndicatorCategory.APPLICATION_STATUS
+            AppIndicator3.IndicatorCategory.APPLICATION_STATUS,
         )
         self.indicator.set_status(AppIndicator3.IndicatorStatus.ACTIVE)
         self.indicator.set_icon_theme_path(self.icon_dir)
@@ -68,12 +81,37 @@ class BotTrayApp:
         self.indicator.set_menu(self.menu)
 
         threading.Thread(target=self._monitor_processes, daemon=True).start()
+        if self.autostart:
+            GLib.idle_add(self._autostart_on_boot)
 
     def _get_pid_file(self, bot_name: str) -> str:
         return f".{bot_name}.pid"
 
+    def _has_bot_token(self, bot_name: str) -> bool:
+        manifest = BOTS.get(bot_name)
+        if not manifest:
+            return False
+        return bool(os.getenv(manifest.token_env) or os.getenv("DISCORD_BOT_TOKEN"))
+
+    def _autostart_on_boot(self):
+        if not self._shutting_down:
+            self.start_all_bots()
+        return False
+
+    def start_all_bots(self, *args):
+        for bot_key, manifest in BOTS.items():
+            if not self._has_bot_token(bot_key):
+                print(f"Skipping autostart for {bot_key}: {manifest.token_env} not configured.")
+                continue
+            if not self.is_bot_running(bot_key):
+                self.start_bot(bot_key)
+
+    def stop_all_bots(self, *args):
+        for bot_key in BOTS:
+            self.stop_bot(bot_key)
+
     def _write_tray_pid(self):
-        with open(TRAY_PID_FILE, "w") as f:
+        with open(TRAY_PID_FILE, "w", encoding="utf-8") as f:
             f.write(str(os.getpid()))
 
     def _setup_signals(self):
@@ -81,11 +119,14 @@ class BotTrayApp:
         signal.signal(signal.SIGTERM, self.handle_exit_signal)
 
     def handle_exit_signal(self, signum, frame):
-        self._cleanup_and_exit()
+        if self._shutting_down:
+            return
+        self._shutting_down = True
+        GLib.idle_add(self._cleanup_and_exit)
 
     def _cleanup_and_exit(self):
-        for bot_key in BOTS.keys():
-            self.stop_bot(bot_key)
+        self._shutting_down = True
+        self.stop_all_bots()
         self.stop_local_ai()
 
         if os.path.exists(TRAY_PID_FILE):
@@ -94,7 +135,7 @@ class BotTrayApp:
             except OSError as e:
                 print(f"Debug: Cleanup failed for {TRAY_PID_FILE}: {e}")
         Gtk.main_quit()
-        os._exit(0)
+        return False
 
     def _generate_native_icons(self):
         os.makedirs(self.icon_dir, exist_ok=True)
@@ -122,7 +163,7 @@ class BotTrayApp:
         log_path = os.path.abspath(log_file)
         os.makedirs(os.path.dirname(log_path), exist_ok=True)
         if not os.path.exists(log_path):
-            open(log_path, 'a').close()
+            open(log_path, "a", encoding="utf-8").close()
 
         if shutil.which("gnome-terminal"):
             subprocess.Popen(["gnome-terminal", "--", "tail", "-f", log_path])
@@ -136,7 +177,6 @@ class BotTrayApp:
             print(f"Could not find a suitable terminal emulator to tail {log_path}")
 
     def _build_menu(self):
-        # Dynamically build Bot menus from Manifest
         for bot_key, manifest in BOTS.items():
             bot_item = Gtk.MenuItem(label=manifest.name)
             bot_submenu = Gtk.Menu()
@@ -170,12 +210,11 @@ class BotTrayApp:
                 "status": status_item,
                 "start": start_item,
                 "stop": stop_item,
-                "restart": restart_item
+                "restart": restart_item,
             }
 
         self.menu.append(Gtk.SeparatorMenuItem())
 
-        # AI Menu
         ai_item = Gtk.MenuItem(label="Local AI Server")
         ai_submenu = Gtk.Menu()
         ai_item.set_submenu(ai_submenu)
@@ -201,6 +240,14 @@ class BotTrayApp:
         self.menu.append(ai_item)
         self.menu.append(Gtk.SeparatorMenuItem())
 
+        item_start_all = Gtk.MenuItem(label="Start All Bots")
+        item_start_all.connect("activate", self.start_all_bots)
+        self.menu.append(item_start_all)
+
+        item_stop_all = Gtk.MenuItem(label="Stop All Bots")
+        item_stop_all.connect("activate", self.stop_all_bots)
+        self.menu.append(item_stop_all)
+
         item_restart = Gtk.MenuItem(label="Restart Master Service (systemd)")
         item_restart.connect("activate", self.restart_entire_service)
         self.menu.append(item_restart)
@@ -212,8 +259,8 @@ class BotTrayApp:
         self.menu.show_all()
 
     def _monitor_processes(self):
-        while True:
-            bot_states = {key: self.is_bot_running(key) for key in BOTS.keys()}
+        while not self._shutting_down:
+            bot_states = {key: self.is_bot_running(key) for key in BOTS}
             ai_running = self.is_ai_running()
             GLib.idle_add(self._update_ui_state, bot_states, ai_running)
             time.sleep(3)
@@ -229,7 +276,8 @@ class BotTrayApp:
 
         for bot_key, is_running in bot_states.items():
             items = self.bot_menu_items.get(bot_key)
-            if not items: continue
+            if not items:
+                continue
 
             items["status"].set_label(f"Status: {'Running' if is_running else 'Stopped'}")
             items["start"].set_sensitive(not is_running)
@@ -242,12 +290,15 @@ class BotTrayApp:
         return False
 
     def start_bot(self, bot_name: str):
-        if self.is_bot_running(bot_name): return
+        if self.is_bot_running(bot_name):
+            return
         manifest = BOTS.get(bot_name)
-        if not manifest: return
+        if not manifest:
+            return
 
         venv_python = os.path.join(os.getcwd(), ".venv", "bin", "python3")
-        if not os.path.exists(venv_python): venv_python = sys.executable
+        if not os.path.exists(venv_python):
+            venv_python = sys.executable
         env = os.environ.copy()
         env["PYTHONPATH"] = os.getcwd() + os.pathsep + env.get("PYTHONPATH", "")
 
@@ -255,32 +306,35 @@ class BotTrayApp:
             cmd=[venv_python, manifest.entrypoint],
             pid_file=self._get_pid_file(bot_name),
             log_file=manifest.log_file,
-            env=env
+            env=env,
         )
 
-        # Optimistic UI update
-        bot_states = {key: self.is_bot_running(key) for key in BOTS.keys()}
+        bot_states = {key: self.is_bot_running(key) for key in BOTS}
         bot_states[bot_name] = True
         GLib.idle_add(self._update_ui_state, bot_states, self.is_ai_running())
 
     def stop_bot(self, bot_name: str):
-        ProcessSupervisor.stop_local_process(self._get_pid_file(bot_name))
+        manifest = BOTS.get(bot_name)
+        ProcessSupervisor.stop_local_process(
+            self._get_pid_file(bot_name),
+            expected_cmd=manifest.entrypoint if manifest else None,
+        )
 
-        bot_states = {key: self.is_bot_running(key) for key in BOTS.keys()}
+        bot_states = {key: self.is_bot_running(key) for key in BOTS}
         bot_states[bot_name] = False
         GLib.idle_add(self._update_ui_state, bot_states, self.is_ai_running())
 
     def restart_bot(self, bot_name: str):
         self.stop_bot(bot_name)
-        time.sleep(1)
         self.start_bot(bot_name)
 
     def start_local_ai(self, *args):
-        if self.is_ai_running(): return
-        log_file = open(os.path.join("logs", "llama_server.log"), "a", encoding="utf-8")
-        self.llama_process = subprocess.Popen(LLAMA_SERVER_CMD, stdout=log_file, stderr=subprocess.STDOUT)
+        if self.is_ai_running():
+            return
+        with open(os.path.join("logs", "llama_server.log"), "a", encoding="utf-8") as log_fh:
+            self.llama_process = subprocess.Popen(LLAMA_SERVER_CMD, stdout=log_fh, stderr=subprocess.STDOUT)
 
-        bot_states = {key: self.is_bot_running(key) for key in BOTS.keys()}
+        bot_states = {key: self.is_bot_running(key) for key in BOTS}
         GLib.idle_add(self._update_ui_state, bot_states, True)
 
     def stop_local_ai(self, *args):
@@ -293,7 +347,7 @@ class BotTrayApp:
                 self.llama_process.kill()
             self.llama_process = None
 
-        bot_states = {key: self.is_bot_running(key) for key in BOTS.keys()}
+        bot_states = {key: self.is_bot_running(key) for key in BOTS}
         GLib.idle_add(self._update_ui_state, bot_states, False)
 
     def restart_entire_service(self, *args):
@@ -301,12 +355,16 @@ class BotTrayApp:
 
     def is_bot_running(self, bot_name: str) -> bool:
         pid_file = self._get_pid_file(bot_name)
+        manifest = BOTS.get(bot_name)
         if os.path.exists(pid_file):
             try:
-                with open(pid_file, "r") as f:
+                with open(pid_file, "r", encoding="utf-8") as f:
                     pid = int(f.read().strip())
-                return ProcessSupervisor.is_process_running(pid)
-            except OSError:
+                return ProcessSupervisor.is_process_running(
+                    pid,
+                    expected_cmd=manifest.entrypoint if manifest else None,
+                )
+            except (OSError, ValueError):
                 pass
         return False
 
@@ -318,15 +376,23 @@ class BotTrayApp:
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="ONM Discord Bot Tray Controller")
+    parser.add_argument(
+        "--no-autostart",
+        action="store_true",
+        help="Open the tray icon without automatically starting all configured bots.",
+    )
+    args = parser.parse_args()
+
     if os.path.exists(TRAY_PID_FILE):
         try:
-            with open(TRAY_PID_FILE, "r") as f:
+            with open(TRAY_PID_FILE, "r", encoding="utf-8") as f:
                 old_pid = int(f.read().strip())
-            if ProcessSupervisor.is_process_running(old_pid):
+            if ProcessSupervisor.is_process_running(old_pid, expected_cmd="tray_app.py"):
                 print(f"Tray app already running (PID: {old_pid}). Exiting.")
                 sys.exit(0)
         except ValueError:
             pass
 
-    app = BotTrayApp()
+    app = BotTrayApp(autostart=not args.no_autostart)
     app.run()
