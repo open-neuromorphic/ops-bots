@@ -39,6 +39,7 @@
   "fireflies": {
     "quota_minutes": 400,
     "alert_threshold_minutes": 320,
+    "min_transcript_chars": 40,
     "classification_rules": [
       {
         "pattern": "(?i)\\b(ec\\s*meeting|executive\\s*committee)\\b|^ec$",

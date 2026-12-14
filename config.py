@@ -107,6 +107,7 @@ FATHOM_EXCLUDED_RECORDING_IDS: list[str] = []
 FIREFLIES_API_URL: str = "https://api.fireflies.ai/graphql"
 FIREFLIES_QUOTA_MINUTES: int = int(get_conf("fireflies.quota_minutes", 400))
 FIREFLIES_ALERT_MINUTES: int = int(get_conf("fireflies.alert_threshold_minutes", 320))
+FIREFLIES_MIN_CHARS: int = int(get_conf("fireflies.min_transcript_chars", 40))
 FIREFLIES_CLASSIFICATION_RULES: list[dict] = get_conf("fireflies.classification_rules", [])
 ARXIV_BASE_URL: str = "http://export.arxiv.org/api/query"
 

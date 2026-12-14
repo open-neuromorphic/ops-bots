@@ -144,9 +144,14 @@ def format_timestamp(value) -> str:
         return str(value or "00:00")
 
 
-def has_verified_sentences(transcript: dict) -> bool:
+def sentence_char_count(transcript: dict) -> int:
     sentences = transcript.get("sentences") or []
-    return any((s.get("text") or "").strip() for s in sentences if isinstance(s, dict))
+    return sum(len((s.get("text") or "").strip()) for s in sentences if isinstance(s, dict))
+
+
+def has_verified_sentences(transcript: dict, min_chars: int | None = None) -> bool:
+    threshold = config.FIREFLIES_MIN_CHARS if min_chars is None else min_chars
+    return sentence_char_count(transcript) >= threshold
 
 
 def find_formatted_file(recording_id: str) -> Optional[Path]:
@@ -367,6 +372,9 @@ async def sync_fireflies() -> FirefliesSyncResult:
     for stale_id in list(pending_reg.items):
         if stale_id not in remote_ids:
             pending_reg.items.pop(stale_id, None)
+            stale_blank = blanks_dir / f"{stale_id}.json"
+            if stale_blank.exists():
+                stale_blank.unlink()
 
     overrides = load_fireflies_overrides()
     now_iso = datetime.now(timezone.utc).isoformat()
@@ -500,7 +508,7 @@ async def prune_recordings(
         raw_path = raw_dir / f"{tid}.json"
         fmt_path = find_formatted_file(tid)
         if not is_verified_archived(raw_path, fmt_path, tid):
-            result.skipped.append(f"{tid} (not verified archived with non-empty sentences)")
+            result.skipped.append(f"{tid} (not verified archived with meaningful sentences)")
             continue
 
         entry = lib.get(f"fireflies:{tid}")

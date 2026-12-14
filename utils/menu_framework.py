@@ -1,8 +1,7 @@
 import logging
 import re
-from typing import Callable, Coroutine, Any, Dict, List
+from typing import Any, Dict, List
 import discord
-from discord.ext import commands
 from pydantic import BaseModel, Field, ConfigDict, field_validator
 
 from services.state_store import TypedStateStore
@@ -76,7 +75,7 @@ class MenuButton(discord.ui.DynamicItem[discord.ui.Button],
                    disabled=item.disabled, payload=match.group("pld"))
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        session = session_store.get(self.session_id)
+        session = await session_store.get_async(self.session_id)
         if session and session.owner_id != interaction.user.id:
             await interaction.response.send_message("❌ This menu session belongs to another user. Please run the command yourself.", ephemeral=True)
             return False
@@ -84,15 +83,15 @@ class MenuButton(discord.ui.DynamicItem[discord.ui.Button],
 
     async def callback(self, interaction: discord.Interaction):
         if self.action == "close_session":
-            session_store.delete(self.session_id)
+            await session_store.delete_async(self.session_id)
             try:
                 if not interaction.response.is_done(): await interaction.response.defer()
                 await interaction.delete_original_response()
-            except:
+            except Exception:
                 pass
             return
 
-        session = session_store.get(self.session_id)
+        session = await session_store.get_async(self.session_id)
         if not session:
             return await interaction.response.send_message("❌ Session expired. Re-run the command.", ephemeral=True)
 

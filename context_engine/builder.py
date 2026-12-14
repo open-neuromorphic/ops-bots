@@ -81,6 +81,21 @@ def _get_entity_glossary_xml(max_tier: str = "ec") -> str:
         return f"<entity_glossary>\n<![CDATA[\n{raw}\n]]>\n</entity_glossary>"
 
 
+def _prune_old_bundles(out_dir: Path, max_tier: str, keep: int = 5) -> int:
+    if not out_dir.exists() or keep < 1:
+        return 0
+    pattern = f"onm_context_{max_tier}_*.xml"
+    matches = sorted(out_dir.glob(pattern), key=lambda p: p.stat().st_mtime, reverse=True)
+    removed = 0
+    for stale in matches[keep:]:
+        try:
+            stale.unlink()
+            removed += 1
+        except OSError:
+            pass
+    return removed
+
+
 async def build_bundle(
     args: ContextBuildRequest,
     caller_name: str,
@@ -177,6 +192,7 @@ async def build_bundle(
         f.write(final_str)
 
     size_bytes = os.path.getsize(out_filepath)
+    _prune_old_bundles(Path(out_dir), max_tier=max_tier, keep=5)
     if progress_cb: await progress_cb(step_idx, "🟩")
     return final_str, out_filepath, size_bytes
 

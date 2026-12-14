@@ -48,7 +48,7 @@ def isolated_library(tmp_path, monkeypatch):
     ContextLibrary._instance = None
 
 
-def test_is_verified_archived_rejects_empty_sentences_stub(isolated_library):
+def test_is_verified_archived_rejects_empty_and_noise_stubs(isolated_library):
     raw_dir = Path(config.FIREFLIES_RAW_DIR)
     fmt_dir = Path(config.FIREFLIES_FMT_DIR)
     raw_dir.mkdir(parents=True, exist_ok=True)
@@ -61,10 +61,15 @@ def test_is_verified_archived_rejects_empty_sentences_stub(isolated_library):
     fmt_p.write_text("## Transcript\n", encoding="utf-8")
 
     assert has_verified_sentences({"sentences": []}) is False
+    assert has_verified_sentences({"sentences": [{"text": "Okay."}, {"text": "Bye."}]}) is False
     assert is_verified_archived(raw_p, fmt_p, stub_id) is False
 
     raw_p.write_text(
-        json.dumps({"id": stub_id, "title": "ONM EC Meeting", "sentences": [{"speaker_name": "A", "text": "Hello"}]}),
+        json.dumps({
+            "id": stub_id,
+            "title": "ONM EC Meeting",
+            "sentences": [{"speaker_name": "A", "text": "Hello everyone, let us begin reviewing the agenda items."}],
+        }),
         encoding="utf-8",
     )
     assert is_verified_archived(raw_p, fmt_p, stub_id) is True
@@ -248,7 +253,10 @@ def test_prune_candidates_and_execution_safety(isolated_library):
     empty_id = "id_empty"
     unindexed_id = "id_unindexed"
 
-    for rid, sentences in [(valid_id, [{"text": "Hello"}]), (empty_id, []), (unindexed_id, [{"text": "World"}])]:
+    valid_sentences = [{"text": "Hello team, this is a full verified meeting transcript with enough text."}]
+    unindexed_sentences = [{"text": "World meeting discussion with plenty of text for verification checks."}]
+
+    for rid, sentences in [(valid_id, valid_sentences), (empty_id, []), (unindexed_id, unindexed_sentences)]:
         (raw_dir / f"{rid}.json").write_text(json.dumps({"id": rid, "sentences": sentences}), encoding="utf-8")
         (fmt_dir / f"2026-10-01_Meeting_{rid}.txt").write_text(f"Transcript {rid}", encoding="utf-8")
 
@@ -321,7 +329,12 @@ def test_sync_all_sources_reconciliation_and_tiers(isolated_library):
     )
 
     (ff_raw / "ff1.json").write_text(
-        json.dumps({"id": "ff1", "title": "ONR Weekly Discussion", "dateString": "2026-11-25T10:00:00Z", "sentences": [{"text": "Hi"}]}),
+        json.dumps({
+            "id": "ff1",
+            "title": "ONR Weekly Discussion",
+            "dateString": "2026-11-25T10:00:00Z",
+            "sentences": [{"text": "Hi everyone, welcome to this week's ONR infrastructure call."}],
+        }),
         encoding="utf-8",
     )
     (ff_fmt / "2026-11-25_ONR_Weekly_ff1.txt").write_text("formatted onr", encoding="utf-8")

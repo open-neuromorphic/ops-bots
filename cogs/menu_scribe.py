@@ -5,6 +5,7 @@ import uuid
 import json
 import logging
 import os
+import time
 from pathlib import Path
 import asyncio
 from datetime import datetime, timedelta, timezone
@@ -37,6 +38,22 @@ from pipeline.summarize.transcript import summarize_stale_transcripts
 
 logger = logging.getLogger(__name__)
 _library_sync_lock = asyncio.Lock()
+
+
+def _prune_expired_ui_sessions(max_age_days: int = 7) -> int:
+    sessions_dir = Path(config.STATE_DIR) / "ui_sessions"
+    if not sessions_dir.exists():
+        return 0
+    cutoff = time.time() - (max_age_days * 86400)
+    pruned = 0
+    for p in sessions_dir.glob("*.json"):
+        try:
+            if p.stat().st_mtime < cutoff:
+                p.unlink()
+                pruned += 1
+        except OSError:
+            pass
+    return pruned
 
 
 def load_queue() -> list[dict]:
@@ -211,7 +228,7 @@ async def handle_ff_prune_preview(interaction: discord.Interaction, session: Men
     content = (
         f"🧹 **Confirm Fireflies Prune ({len(candidates)} recordings, ~{total_mins:.1f} min)**\n\n"
         "Every item below is **SHA-256 verified** in `sources/fireflies/` and indexed in `library.json` "
-        "with non-empty sentences. Empty/pending transcripts are automatically excluded.\n\n"
+        "with meaningful spoken content. Empty/noise stubs are automatically excluded.\n\n"
     )
     for c in candidates:
         content += f"- `{c.date}` | `{c.duration_minutes:.1f}m` | `[{c.audience_tier}]` **{c.title}**\n"
@@ -623,9 +640,10 @@ class ScribeMenuCog(commands.Cog):
                 except Exception as e:
                     logger.error(f"Daily GitHub snapshot sync failed: {e}")
                 updated, skipped, _ = await asyncio.to_thread(sync_all_sources)
+                pruned_sessions = await asyncio.to_thread(_prune_expired_ui_sessions, 7)
                 logger.info(
                     f"Daily library sync finished: {synced_discord} discord month(s) refreshed, "
-                    f"{updated} library entries updated, {skipped} skipped."
+                    f"{updated} library entries updated, {skipped} skipped, {pruned_sessions} old UI session(s) pruned."
                 )
                 if config.GEMINI_API_KEY:
                     try:

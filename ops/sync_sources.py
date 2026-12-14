@@ -45,6 +45,18 @@ def _extract_date_from_filename(stem: str, fallback: str = "1970-01-01") -> str:
     return fallback
 
 
+def _unlink_orphan_summary(entry) -> None:
+    if not entry or not getattr(entry, "summary_path", None):
+        return
+    try:
+        sum_p = Path(entry.summary_path).resolve()
+        sums_root = Path(config.SUMMARIES_DIR).resolve()
+        if sum_p.is_relative_to(sums_root) and sum_p.exists():
+            sum_p.unlink()
+    except OSError:
+        pass
+
+
 def sync_all_sources() -> tuple[int, int, str]:
     logs = []
 
@@ -70,14 +82,11 @@ def sync_all_sources() -> tuple[int, int, str]:
 
                 if txt_file.name in superseded_ec:
                     existing = lib.get(entry_id)
-                    if existing and not existing.excluded:
-                        lib.add_or_update(
-                            entry_id,
-                            excluded=True,
-                            exclusion_reason="Superseded by verified Fireflies transcript",
-                        )
+                    if existing:
+                        _unlink_orphan_summary(existing)
+                        lib.delete(entry_id)
                         updated_count += 1
-                        log(f"  ~ Superseded: {entry_id}")
+                        log(f"  ~ Pruned superseded: {entry_id}")
                     else:
                         skipped_count += 1
                     continue
@@ -109,9 +118,16 @@ def sync_all_sources() -> tuple[int, int, str]:
                 try:
                     data = json.loads(json_file.read_text(encoding="utf-8"))
                     rec_id = str(data.get("id") or json_file.stem)
+                    entry_id = f"fireflies:{rec_id}"
                     if not has_verified_sentences(data):
-                        log(f"  ! Skipping untranscribed/empty Fireflies stub: {rec_id}")
-                        skipped_count += 1
+                        existing = lib.get(entry_id)
+                        if existing:
+                            _unlink_orphan_summary(existing)
+                            lib.delete(entry_id)
+                            updated_count += 1
+                        else:
+                            skipped_count += 1
+                        log(f"  ! Skipping untranscribed/noise Fireflies stub: {rec_id}")
                         continue
 
                     fmt_file = find_formatted_file(rec_id)
@@ -127,7 +143,6 @@ def sync_all_sources() -> tuple[int, int, str]:
                     ov = overrides.get(rec_id)
                     is_excluded = bool(ov and ov.excluded)
 
-                    entry_id = f"fireflies:{rec_id}"
                     existing = lib.get(entry_id)
                     needs_meta_refresh = (
                         existing is None
@@ -268,9 +283,11 @@ def sync_all_sources() -> tuple[int, int, str]:
 
                     existing = lib.get(entry_id)
                     if is_empty_period:
-                        if existing and not existing.excluded:
-                            lib.add_or_update(entry_id, excluded=True, exclusion_reason="empty_period")
+                        if existing:
+                            _unlink_orphan_summary(existing)
+                            lib.delete(entry_id)
                             updated_count += 1
+                            log(f"  ~ Pruned empty Discord period: {entry_id}")
                         else:
                             skipped_count += 1
                         continue
@@ -292,6 +309,18 @@ def sync_all_sources() -> tuple[int, int, str]:
                     )
                     updated_count += 1
                     log(f"  + Added/Updated: {entry_id} [{tier}]")
+
+        # Garbage-collect entries whose source_path has been moved or deleted from disk
+        gc_types = {"ec_transcript", "meeting_transcript", "discord_history", "event_digest"}
+        pruned_missing = 0
+        for entry_id, entry in list(lib.entries.items()):
+            if entry.source_type in gc_types and entry.source_path and not Path(entry.source_path).exists():
+                _unlink_orphan_summary(entry)
+                lib.delete(entry_id)
+                pruned_missing += 1
+        if pruned_missing:
+            updated_count += pruned_missing
+            log(f"\n🧹 Pruned {pruned_missing} stale entries missing source files on disk.")
 
     log(f"\n✅ Sync Complete. Updated {updated_count} files, skipped {skipped_count} unchanged files.")
     return updated_count, skipped_count, "\n".join(logs)

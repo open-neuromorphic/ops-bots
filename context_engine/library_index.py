@@ -144,3 +144,14 @@ class ContextLibrary:
             self._dirty = True
         else:
             self._save()
+
+    def delete(self, entry_id: str) -> bool:
+        self._reload_if_changed()
+        if entry_id not in self.entries:
+            return False
+        del self.entries[entry_id]
+        if self._batch_depth > 0:
+            self._dirty = True
+        else:
+            self._save()
+        return True
