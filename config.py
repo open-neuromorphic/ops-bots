@@ -40,8 +40,12 @@ class Settings(BaseSettings):
     FIREFLIES_API_KEY: str | None = None
     LIBRARY_BASE_DIR: str = "~/Documents/onm-library"
 
-    LLM_STRONG_MODEL: str = "gemini-3.5-flash"
+    LLM_STRONG_MODEL: str = "gemini-4-hydrogen"
+    LLM_STRONG_FALLBACK_MODEL: str = "gemini-3.8-flash"
+    LLM_EXTRA_FALLBACK_MODELS: str = "gemini-3.6-flash,gemini-3.5-flash-lite"
     LLM_FAST_MODEL: str = "gemini-3.5-flash-lite"
+    LLM_STRONG_THINKING_LEVEL: str = "xhigh"
+    LLM_FAST_THINKING_LEVEL: str = "minimal"
     GEMINI_API_KEY: str | None = None
     LLAMA_CPP_ENDPOINT: str | None = None
 

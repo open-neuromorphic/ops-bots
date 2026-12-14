@@ -363,6 +363,11 @@ async def sync_fireflies() -> FirefliesSyncResult:
     result.total_remote = len(stubs)
 
     pending_reg = await pending_store.get_async("pending_transcription") or FirefliesPendingRegistry()
+    remote_ids = {s["id"] for s in stubs}
+    for stale_id in list(pending_reg.items):
+        if stale_id not in remote_ids:
+            pending_reg.items.pop(stale_id, None)
+
     overrides = load_fireflies_overrides()
     now_iso = datetime.now(timezone.utc).isoformat()
 

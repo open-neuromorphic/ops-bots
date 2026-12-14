@@ -2,6 +2,8 @@ from pydantic import BaseModel
 from typing import Optional, Literal, Dict, Any
 from models.library import AudienceTier
 
+ThinkingLevel = Literal["minimal", "low", "medium", "high", "xhigh"]
+
 
 class ContextBuildRequest(BaseModel):
     profile: Literal["full", "compact", "hybrid"]
@@ -29,4 +31,5 @@ class LLMRequest(BaseModel):
     multimodal_data: Optional[list[Dict[str, str]]] = None
     max_tokens: int = 8000
     response_schema: Optional[Dict[str, Any]] = None
-    thinking_level: Literal["minimal", "low", "medium", "high"] = "high"
+    thinking_level: Optional[ThinkingLevel] = None
+    timeout_seconds: Optional[float] = None

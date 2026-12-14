@@ -78,6 +78,7 @@ def test_classify_fireflies_meeting_rules_and_fail_closed():
         "Open Neuromorphic Research - Research Program Collab",
         "Open Science Research Infrastructure Discussion",
         "Discussion Regarding RANC and Potential Collaboration with Open-Neuromorphic",
+        "ModNEF and Open Neuromorphic: exploring FPGA collaboration",
         "ONR Weekly Discussion",
         "CList & PaP Process Brainstorm",
     ]

@@ -47,7 +47,7 @@
         "audience_tier": "ec"
       },
       {
-        "pattern": "(?i)(chris\\s*marcum|nssp|strathclyde|neurosync|research\\s*program\\s*collab|open\\s*science\\s*research\\s*infra|research\\s*infrastructure|\\branc\\b|onr\\s*weekly|clist\\s*&?\\s*pap|sercan)",
+        "pattern": "(?i)(chris\\s*marcum|nssp|strathclyde|neurosync|research\\s*program\\s*collab|open\\s*science\\s*research\\s*infra|research\\s*infrastructure|\\branc\\b|\\bmodnef\\b|onr\\s*weekly|clist\\s*&?\\s*pap|sercan)",
         "source_type": "meeting_transcript",
         "category_tag": "onr-meeting",
         "audience_tier": "onr_dev"

@@ -1,3 +1,4 @@
+import asyncio
 import json
 from pathlib import Path
 from datetime import datetime, timezone
@@ -41,7 +42,12 @@ def _build_sanitized_glossary_guide() -> str | None:
     return "Entity Glossary (aliases for speaker disambiguation):\n" + json.dumps(sanitized, indent=2)
 
 
-async def summarize_stale_transcripts(lib: ContextLibrary, force: bool = False) -> int:
+async def summarize_stale_transcripts(
+    lib: ContextLibrary,
+    force: bool = False,
+    max_items: int | None = None,
+    delay_seconds: float = 0.0,
+) -> int:
     transcripts = (
         lib.query(source_type="meeting_transcript")
         + lib.query(source_type="ec_transcript")
@@ -57,9 +63,14 @@ async def summarize_stale_transcripts(lib: ContextLibrary, force: bool = False) 
     summaries_dir.mkdir(parents=True, exist_ok=True)
 
     summarized_count = 0
+    llm_calls = 0
 
     with lib.batch():
         for entry in transcripts:
+            if max_items is not None and llm_calls >= max_items:
+                logger.info(f"Reached --limit {max_items} LLM calls for this run; stopping cleanly.")
+                break
+
             if entry.excluded or not entry.source_path:
                 continue
 
@@ -87,6 +98,9 @@ async def summarize_stale_transcripts(lib: ContextLibrary, force: bool = False) 
                         f"```text\n{source_text.strip()}\n```\n"
                     )
             else:
+                if delay_seconds > 0 and llm_calls > 0:
+                    await asyncio.sleep(delay_seconds)
+
                 is_discord = entry.source_type == "discord_history"
                 guide_for_entry = ec_guide_text if entry.audience_tier == "ec" else non_ec_guide_text
                 system_prompt = render_template(
@@ -104,7 +118,9 @@ async def summarize_stale_transcripts(lib: ContextLibrary, force: bool = False) 
                 )
 
                 response = await route_with_retry(req)
+                llm_calls += 1
                 model_used = response.model_used
+                logger.info(f"  -> Completed via {model_used} (in={response.input_tokens}, out={response.output_tokens})")
                 try:
                     response_content = TranscriptSummaryResponse.model_validate_json(response.content).markdown_summary
                 except Exception as e:

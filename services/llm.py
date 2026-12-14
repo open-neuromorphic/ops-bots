@@ -1,15 +1,22 @@
-import json
 import asyncio
-from enum import Enum
-from pydantic import BaseModel
-from typing import Optional, List, Dict, Any
-import aiohttp
+import json
 import logging
+import re
+import time
+from enum import Enum
+from typing import Any, Dict, List, Optional
+import aiohttp
+from pydantic import BaseModel
+
 import config
+from models.requests import LLMRequest
 from services.http import get_session
-from models.requests import LLMRequest, ConversationMessage
 
 logger = logging.getLogger(__name__)
+
+_model_cooldown_until: dict[str, float] = {}
+_DEPRECATED_MODELS = {"gemini-3.5-flash", "gemini-2.5-flash", "gemini-2.5-pro", "gemini-4-argon"}
+_RETRYABLE_STATUSES = {429, 500, 502, 503, 504, 404}
 
 
 class TaskType(Enum):
@@ -25,6 +32,111 @@ class LLMResponse(BaseModel):
     output_tokens: int = 0
 
 
+class GeminiAPIError(RuntimeError):
+    def __init__(
+        self,
+        status: int,
+        model: str,
+        message: str,
+        retry_after: float | None = None,
+        is_daily_quota: bool = False,
+    ):
+        self.status = status
+        self.model = model
+        self.message = message
+        self.retry_after = retry_after
+        self.is_daily_quota = is_daily_quota
+        super().__init__(f"Gemini {model} HTTP {status}: {message}")
+
+
+def clear_model_cooldowns() -> None:
+    _model_cooldown_until.clear()
+
+
+def resolve_thinking_level(model: str, requested: Optional[str], task_type: str) -> str:
+    lvl = (requested or (
+        config.LLM_STRONG_THINKING_LEVEL if task_type == TaskType.STRONG.value else config.LLM_FAST_THINKING_LEVEL
+    )).lower().strip()
+
+    m = (model or "").lower()
+    if m.startswith("gemini-4-"):
+        if lvl == "minimal":
+            return "LOW"
+        if lvl in ("low", "medium", "high", "xhigh"):
+            return lvl.upper()
+        return "HIGH"
+
+    if "gemini-3.8-flash" in m or "gemini-3.1-pro" in m:
+        if lvl == "xhigh":
+            return "HIGH"
+        if lvl == "minimal":
+            return "LOW"
+        if lvl in ("low", "medium", "high"):
+            return lvl.upper()
+        return "HIGH"
+
+    if lvl == "xhigh":
+        return "HIGH"
+    if lvl in ("minimal", "low", "medium", "high"):
+        return lvl.upper()
+    return "HIGH"
+
+
+def get_gemini_model_chain(task_type: str) -> list[str]:
+    extras = [m.strip() for m in getattr(config, "LLM_EXTRA_FALLBACK_MODELS", "").split(",") if m.strip()]
+    if task_type == TaskType.STRONG.value:
+        raw_chain = [config.LLM_STRONG_MODEL, config.LLM_STRONG_FALLBACK_MODEL] + extras
+    else:
+        raw_chain = [config.LLM_FAST_MODEL, config.LLM_STRONG_FALLBACK_MODEL] + extras + [config.LLM_STRONG_MODEL]
+
+    chain: list[str] = []
+    for m in raw_chain:
+        name = (m or "").strip()
+        if not name or name in chain:
+            continue
+        if name in _DEPRECATED_MODELS:
+            logger.warning(f"Configured Gemini model '{name}' is deprecated; update secrets/.env.")
+        chain.append(name)
+    return chain
+
+
+def _parse_gemini_error(status: int, model: str, headers: Any, err_text: str) -> GeminiAPIError:
+    retry_after: float | None = None
+    if headers:
+        ra = headers.get("Retry-After")
+        if ra:
+            try:
+                retry_after = float(ra)
+            except ValueError:
+                pass
+
+    if retry_after is None:
+        m_delay = re.search(r'"retryDelay"\s*:\s*"([0-9.]+)s"', err_text)
+        if m_delay:
+            try:
+                retry_after = float(m_delay.group(1))
+            except ValueError:
+                pass
+
+    lower = err_text.lower()
+    is_daily = (
+        status == 429
+        and (
+            "perday" in lower
+            or "rpd" in lower
+            or "requestsperday" in lower
+            or (retry_after is not None and retry_after > 120)
+        )
+    )
+    return GeminiAPIError(
+        status=status,
+        model=model,
+        message=err_text[:600],
+        retry_after=retry_after,
+        is_daily_quota=is_daily,
+    )
+
+
 def _clean_gemini_schema(schema: dict, defs: dict = None) -> dict:
     if defs is None:
         defs = schema.get("$defs", {})
@@ -37,7 +149,7 @@ def _clean_gemini_schema(schema: dict, defs: dict = None) -> dict:
 
         cleaned = {}
         for k, v in schema.items():
-            if k in ("$defs", "title", "default"):
+            if k in ("$defs", "title", "default", "additionalProperties"):
                 continue
 
             if k == "anyOf" and isinstance(v, list):
@@ -60,52 +172,39 @@ def _clean_gemini_schema(schema: dict, defs: dict = None) -> dict:
         return cleaned
     elif isinstance(schema, list):
         return [_clean_gemini_schema(item, defs) for item in schema]
-    else:
-        return schema
+    return schema
 
 
-async def route(request: LLMRequest) -> LLMResponse:
-    local_endpoint = config.LLAMA_CPP_ENDPOINT or "http://127.0.0.1:8080"
+def _extract_gemini_text(data: dict, model: str) -> str:
+    candidates = data.get("candidates") or []
+    if not candidates:
+        raise RuntimeError(f"Gemini {model} returned no candidates: {json.dumps(data)[:400]}")
 
-    if request.multimodal_data and config.GEMINI_API_KEY:
-        return await _call_gemini(request)
-
-    try:
-        return await _call_llama(request, local_endpoint)
-    except (aiohttp.ClientConnectorError, asyncio.TimeoutError) as e:
-        logger.warning(f"Local AI Server unreachable/timeout ({e}). Falling back to Gemini API...")
-        if config.GEMINI_API_KEY:
-            return await _call_gemini(request)
-        raise ValueError("Local LLM failed and GEMINI_API_KEY is not set.")
-    except Exception as e:
-        logger.warning(f"Local AI Server error: {e}. Falling back to Gemini API...")
-        if config.GEMINI_API_KEY:
-            return await _call_gemini(request)
-        raise e
+    first = candidates[0]
+    parts = (first.get("content") or {}).get("parts") or []
+    text_chunks = [
+        p["text"]
+        for p in parts
+        if isinstance(p, dict) and p.get("text") is not None and not p.get("thought")
+    ]
+    if not text_chunks:
+        reason = first.get("finishReason", "UNKNOWN")
+        raise RuntimeError(f"Gemini {model} returned no text parts (finishReason={reason}).")
+    return "".join(text_chunks)
 
 
-async def route_with_retry(request: LLMRequest, max_attempts: int = 4) -> LLMResponse:
-    for attempt in range(max_attempts):
-        try:
-            return await route(request)
-        except aiohttp.ClientResponseError as e:
-            if e.status in (429, 500, 502, 503, 504) and attempt < max_attempts - 1:
-                wait_time = 3 ** attempt
-                logger.warning(
-                    f"LLM API busy (Status {e.status}). Retrying in {wait_time}s (Attempt {attempt + 1}/{max_attempts})...")
-                await asyncio.sleep(wait_time)
-            else:
-                raise e
-        except Exception as e:
-            if attempt == max_attempts - 1:
-                raise e
-            wait_time = 3 ** attempt
-            logger.warning(f"LLM Error: {e}. Retrying in {wait_time}s...")
-            await asyncio.sleep(wait_time)
+async def _call_gemini(
+    request: LLMRequest,
+    model_override: str | None = None,
+    thinking_override: str | None = None,
+    has_fallback: bool = False,
+) -> LLMResponse:
+    if not config.GEMINI_API_KEY:
+        raise ValueError("GEMINI_API_KEY is not set.")
 
-
-async def _call_gemini(request: LLMRequest) -> LLMResponse:
-    model = config.LLM_STRONG_MODEL if request.task_type == TaskType.STRONG.value else config.LLM_FAST_MODEL
+    model = model_override or (
+        config.LLM_STRONG_MODEL if request.task_type == TaskType.STRONG.value else config.LLM_FAST_MODEL
+    )
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 
     contents = []
@@ -114,50 +213,126 @@ async def _call_gemini(request: LLMRequest) -> LLMResponse:
             contents.append({"role": msg.role, "parts": [{"text": msg.content}]})
 
     parts = []
-
     if request.multimodal_data:
         for media in request.multimodal_data:
             parts.append({
                 "inlineData": {
                     "mimeType": media["mime_type"],
-                    "data": media["data"]
+                    "data": media["data"],
                 }
             })
 
     parts.append({"text": request.prompt})
     contents.append({"role": "user", "parts": parts})
 
-    payload = {"contents": contents}
-
+    payload: Dict[str, Any] = {"contents": contents}
     if request.system:
         payload["systemInstruction"] = {"parts": [{"text": request.system}]}
 
-    generation_config = {}
-
+    effective_thinking = resolve_thinking_level(model, thinking_override or request.thinking_level, request.task_type)
+    generation_config: Dict[str, Any] = {
+        "thinkingConfig": {"thinkingLevel": effective_thinking}
+    }
     if request.response_schema:
         generation_config["responseMimeType"] = "application/json"
         generation_config["responseSchema"] = _clean_gemini_schema(request.response_schema)
+    payload["generationConfig"] = generation_config
 
-    if request.thinking_level:
-        generation_config["thinkingConfig"] = {"thinkingLevel": request.thinking_level.upper()}
-
-    if generation_config:
-        payload["generationConfig"] = generation_config
-
-    headers = {}
-    if config.GEMINI_API_KEY:
-        headers["x-goog-api-key"] = config.GEMINI_API_KEY
-
+    headers = {"x-goog-api-key": config.GEMINI_API_KEY}
     session = await get_session()
-    async with session.post(url, json=payload, headers=headers) as resp:
+    default_total = 90.0 if has_fallback else 240.0
+    total_timeout = request.timeout_seconds or default_total
+    read_timeout = min(total_timeout, 240.0)
+    connect_timeout = min(total_timeout, 15.0)
+    timeout = aiohttp.ClientTimeout(
+        total=total_timeout,
+        connect=connect_timeout,
+        sock_connect=connect_timeout,
+        sock_read=read_timeout,
+    )
+
+    async with session.post(url, json=payload, headers=headers, timeout=timeout) as resp:
         if resp.status != 200:
             err_text = await resp.text()
-            logger.error(f"Gemini API Error: {err_text}")
-        resp.raise_for_status()
+            logger.error(f"Gemini API Error ({model}, HTTP {resp.status}): {err_text[:400]}")
+            raise _parse_gemini_error(resp.status, model, resp.headers, err_text)
 
         data = await resp.json()
-        content = data["candidates"][0]["content"]["parts"][0]["text"]
-        return LLMResponse(content=content, model_used=f"gemini ({model})")
+        content = _extract_gemini_text(data, model)
+        usage = data.get("usageMetadata") or {}
+        in_tok = int(usage.get("promptTokenCount") or 0)
+        out_tok = int(usage.get("candidatesTokenCount") or 0) + int(usage.get("thoughtsTokenCount") or 0)
+        return LLMResponse(
+            content=content,
+            model_used=f"gemini ({model}, thinking={effective_thinking.lower()})",
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+        )
+
+
+async def _call_gemini_with_fallback(request: LLMRequest) -> LLMResponse:
+    chain = get_gemini_model_chain(request.task_type)
+    if not chain:
+        raise ValueError("No Gemini models configured.")
+
+    now = time.monotonic()
+    active_models = [m for m in chain if _model_cooldown_until.get(m, 0.0) <= now]
+    if not active_models:
+        active_models = sorted(chain, key=lambda m: _model_cooldown_until.get(m, 0.0))
+
+    last_err: Exception | None = None
+    for idx, model in enumerate(active_models):
+        has_more = idx < len(active_models) - 1
+        try:
+            return await _call_gemini(request, model_override=model, has_fallback=has_more)
+        except GeminiAPIError as e:
+            last_err = e
+            if e.status not in _RETRYABLE_STATUSES:
+                raise e
+
+            # On 503 capacity rejection at XHIGH, try HIGH once on the same model before leaving it
+            if e.status == 503 and resolve_thinking_level(model, request.thinking_level, request.task_type) == "XHIGH":
+                try:
+                    logger.warning(f"Gemini '{model}' returned 503 at XHIGH; stepping down to HIGH...")
+                    return await _call_gemini(
+                        request,
+                        model_override=model,
+                        thinking_override="high",
+                        has_fallback=has_more,
+                    )
+                except GeminiAPIError as step_err:
+                    e = step_err
+                    last_err = step_err
+                    if step_err.status not in _RETRYABLE_STATUSES:
+                        raise step_err
+                except (aiohttp.ClientError, asyncio.TimeoutError) as step_err:
+                    last_err = step_err
+
+            if e.status == 404:
+                cooldown = 3600.0
+            elif e.is_daily_quota:
+                cooldown = 900.0
+            elif e.retry_after is not None:
+                cooldown = min(max(e.retry_after, 5.0), 300.0)
+            else:
+                cooldown = 60.0
+            _model_cooldown_until[model] = time.monotonic() + cooldown
+
+            if has_more:
+                next_model = active_models[idx + 1]
+                logger.warning(
+                    f"Gemini model '{model}' hit HTTP {e.status} ({'daily quota' if e.is_daily_quota else 'rate/capacity'}). "
+                    f"Falling back to '{next_model}'..."
+                )
+        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+            last_err = e
+            _model_cooldown_until[model] = time.monotonic() + 60.0
+            if has_more:
+                next_model = active_models[idx + 1]
+                logger.warning(f"Gemini transport/timeout error on '{model}': {e}. Falling back to '{next_model}'...")
+
+    assert last_err is not None
+    raise last_err
 
 
 async def _call_llama(request: LLMRequest, endpoint: str) -> LLMResponse:
@@ -169,16 +344,15 @@ async def _call_llama(request: LLMRequest, endpoint: str) -> LLMResponse:
         messages.extend([msg.model_dump() for msg in request.conversation])
     messages.append({"role": "user", "content": request.prompt})
 
-    payload = {"messages": messages, "temperature": 0.2, "max_tokens": request.max_tokens}
-
+    payload: Dict[str, Any] = {"messages": messages, "temperature": 0.2, "max_tokens": request.max_tokens}
     if request.response_schema:
         payload["response_format"] = {
             "type": "json_object",
-            "schema": request.response_schema
+            "schema": request.response_schema,
         }
 
     session = await get_session()
-    timeout = aiohttp.ClientTimeout(total=1800)
+    timeout = aiohttp.ClientTimeout(total=1800, connect=5, sock_connect=5, sock_read=1800)
     async with session.post(url, json=payload, timeout=timeout) as resp:
         if resp.status != 200:
             err_text = await resp.text()
@@ -186,3 +360,45 @@ async def _call_llama(request: LLMRequest, endpoint: str) -> LLMResponse:
         data = await resp.json()
         content = data["choices"][0]["message"]["content"]
         return LLMResponse(content=content, model_used="llama.cpp (local)")
+
+
+async def route(request: LLMRequest) -> LLMResponse:
+    local_endpoint = config.LLAMA_CPP_ENDPOINT or "http://127.0.0.1:8080"
+
+    if request.multimodal_data and config.GEMINI_API_KEY:
+        return await _call_gemini_with_fallback(request)
+
+    try:
+        return await _call_llama(request, local_endpoint)
+    except (aiohttp.ClientConnectorError, asyncio.TimeoutError) as e:
+        logger.warning(f"Local AI Server unreachable/timeout ({e}). Falling back to Gemini API...")
+        if config.GEMINI_API_KEY:
+            return await _call_gemini_with_fallback(request)
+        raise ValueError("Local LLM failed and GEMINI_API_KEY is not set.")
+    except Exception as e:
+        logger.warning(f"Local AI Server error: {e}. Falling back to Gemini API...")
+        if config.GEMINI_API_KEY:
+            return await _call_gemini_with_fallback(request)
+        raise e
+
+
+async def route_with_retry(request: LLMRequest, max_attempts: int = 3) -> LLMResponse:
+    for attempt in range(max_attempts):
+        try:
+            return await route(request)
+        except GeminiAPIError as e:
+            if e.status not in _RETRYABLE_STATUSES or attempt == max_attempts - 1:
+                raise e
+            if e.is_daily_quota and all(_model_cooldown_until.get(m, 0.0) > time.monotonic() for m in get_gemini_model_chain(request.task_type)):
+                raise e
+            wait_time = min(e.retry_after or (5.0 * (2 ** attempt)), 65.0)
+            logger.warning(f"All Gemini fallback models busy (last HTTP {e.status}). Retrying in {wait_time:.1f}s (Attempt {attempt + 1}/{max_attempts})...")
+            await asyncio.sleep(wait_time)
+        except ValueError:
+            raise
+        except Exception as e:
+            if attempt == max_attempts - 1:
+                raise e
+            wait_time = 3 ** attempt
+            logger.warning(f"LLM Error: {e}. Retrying in {wait_time}s...")
+            await asyncio.sleep(wait_time)
