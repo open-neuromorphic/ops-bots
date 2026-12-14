@@ -76,7 +76,7 @@ class IdentityValidationCog(commands.Cog):
                 rev_channel = resolve_text_channel(guild, config.ONR_REVIEWERS_CHANNEL)
                 if rev_channel:
                     await rev_channel.send(
-                        f"🔔 **Verification Request:** {interaction.user.mention} wants to link their `{platform}` account.\nURL: <{url}>\nToken: `{token}`\n*Run `/onm-ident-verify user:{interaction.user.name}` once you've checked the bio.*")
+                        f"🔔 **Verification Request:** {interaction.user.mention} wants to link their `{platform}` account.\nURL: <{url}>\nToken: `{token}`\n*Run `/onm-ident-verify member:{interaction.user.name}` once you've checked the bio.*")
 
         except Exception as e:
             await report_error(interaction, e, "Failed to initiate identity link")

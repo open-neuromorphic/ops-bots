@@ -4,7 +4,6 @@ import os
 import sys
 from pathlib import Path
 
-# Fix ModuleNotFoundError by injecting project root into sys.path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 import config
@@ -110,7 +109,7 @@ async def test_pipeline():
         input("\nPress Enter to proceed to Step 2 (Clone repo & Build Context)...")
 
         print("\n--- STEP 2: Building Prompt Context ---")
-        print("Cloning/pulling repository (check ~/Documents/onm-library/github_data/repos/ after this)...")
+        print(f"Cloning/pulling repository (check {config.GITHUB_DATA_DIR}/repos/ after this)...")
         prompt = await build_prompt_context(issue_context, candidates)
         print(f"Prompt built successfully. Size: {len(prompt)} characters.")
 

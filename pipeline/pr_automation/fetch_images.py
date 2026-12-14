@@ -1,136 +1,89 @@
-import re
-import ipaddress
 import asyncio
-from urllib.parse import urlparse
-from bs4 import BeautifulSoup
-from pydantic import BaseModel
-from io import BytesIO
-from PIL import Image, UnidentifiedImageError
+from unittest.mock import AsyncMock, patch
 import aiohttp
-
-import config
-
-MD_IMAGE_RE = re.compile(r'!\[([^\]]*)\]\((https?://[^\s)]+)\)')
-RAW_URL_RE = re.compile(r'(https?://\S+\.(?:png|jpe?g|gif|webp)(?:\?\S*)?)', re.IGNORECASE)
-
-
-class ImageCandidate(BaseModel):
-    candidate_id: str
-    url: str
-    alt_text: str | None = None
-    source_location: str
-    surrounding_text: str = ""
+import pytest
+from models.github import GitHubComment, GitHubUser
+from pipeline.pr_automation.fetch_images import SafeSSRFResolver, _extract_from_text, extract_image_candidates
+from pipeline.pr_automation.fetch_issue import IssueContext
 
 
-class ImageDownloadError(Exception):
-    pass
+def test_extract_markdown_syntax():
+    text = "Here is an image: ![Alt text](https://example.com/logo.png)"
+    candidates, _ = _extract_from_text(text, "issue_body", 1)
+
+    assert len(candidates) == 1
+    assert candidates[0].url == "https://example.com/logo.png"
+    assert candidates[0].alt_text == "Alt text"
+    assert "Here is an image:" in candidates[0].surrounding_text
 
 
-class SafeSSRFResolver(aiohttp.DefaultResolver):
-    """Custom DNS Resolver to prevent SSRF and DNS Rebinding TOCTOU attacks."""
+def test_extract_html_img_tag():
+    text = '<img src="https://example.com/logo.jpg" alt="test" width="200">'
+    candidates, _ = _extract_from_text(text, "issue_body", 1)
 
-    async def resolve(self, host: str, port: int, family: int) -> list[dict]:
-        hosts = await super().resolve(host, port, family)
-        safe_hosts = []
-        for h in hosts:
-            try:
-                ip = ipaddress.ip_address(h['host'])
-                if not (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved):
-                    safe_hosts.append(h)
-            except ValueError:
-                continue
-
-        if not safe_hosts:
-            raise OSError(f"SSRF Attempt detected. No public routable IPs resolved for {host}")
-        return safe_hosts
+    assert len(candidates) == 1
+    assert candidates[0].url == "https://example.com/logo.jpg"
+    assert candidates[0].alt_text == "test"
 
 
-def _extract_from_text(text: str, source_location: str, next_id: int) -> tuple[list[ImageCandidate], int]:
-    candidates, seen = [], set()
+def test_extract_bare_url():
+    text = "Check this out https://example.com/logo.webp?size=large"
+    candidates, _ = _extract_from_text(text, "issue_body", 1)
 
-    for m in MD_IMAGE_RE.finditer(text):
-        alt, url = m.group(1), m.group(2)
-        if url in seen:
-            continue
-        seen.add(url)
-        candidates.append(ImageCandidate(
-            candidate_id=f"img_{next_id}", url=url, alt_text=alt or None,
-            source_location=source_location,
-            surrounding_text=text[max(0, m.start() - 80):m.start()].strip()
-        ))
-        next_id += 1
-
-    for img in BeautifulSoup(text, "html.parser").find_all("img"):
-        url = img.get("src")
-        if not url or url in seen:
-            continue
-        seen.add(url)
-        candidates.append(ImageCandidate(
-            candidate_id=f"img_{next_id}", url=url, alt_text=img.get("alt"),
-            source_location=source_location, surrounding_text=""
-        ))
-        next_id += 1
-
-    for m in RAW_URL_RE.finditer(text):
-        url = m.group(1)
-        if url in seen:
-            continue
-        seen.add(url)
-        candidates.append(ImageCandidate(
-            candidate_id=f"img_{next_id}", url=url, alt_text=None,
-            source_location=source_location,
-            surrounding_text=text[max(0, m.start() - 80):m.start()].strip()
-        ))
-        next_id += 1
-
-    return candidates, next_id
+    assert len(candidates) == 1
+    assert candidates[0].url == "https://example.com/logo.webp?size=large"
+    assert "Check this out" in candidates[0].surrounding_text
 
 
-def extract_image_candidates(issue) -> list[ImageCandidate]:
-    all_candidates, next_id = [], 1
-    found, next_id = _extract_from_text(issue.body, "issue_body", next_id)
-    all_candidates += found
-    for i, c in enumerate(issue.comments, start=1):
-        found, next_id = _extract_from_text(c.body, f"comment_{i}", next_id)
-        all_candidates += found
-    return all_candidates
+def test_deduplication():
+    text = """
+    ![alt](https://example.com/logo.png)
+    <img src="https://example.com/logo.png">
+    https://example.com/logo.png
+    """
+    candidates, _ = _extract_from_text(text, "issue_body", 1)
+    assert len(candidates) == 1
 
 
-async def download_image(url: str) -> tuple[bytes, str]:
-    parsed = urlparse(url)
-    if parsed.scheme not in ("http", "https"):
-        raise ImageDownloadError(f"Unsupported scheme: {parsed.scheme}")
-
-    # Enforce safe DNS resolution inside the client session
-    connector = aiohttp.TCPConnector(resolver=SafeSSRFResolver())
-    timeout = aiohttp.ClientTimeout(total=config.IMAGE_FETCH_TIMEOUT_SECONDS)
-
-    try:
-        async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
-            async with session.get(url, allow_redirects=True, max_redirects=3) as resp:
-                resp.raise_for_status()
-                content_type = resp.headers.get("Content-Type", "").split(";")[0].strip().lower()
-                if content_type not in config.ALLOWED_LOGO_CONTENT_TYPES_SET:
-                    raise ImageDownloadError(f"Unexpected content-type: {content_type}")
-
-                content_length = resp.headers.get("Content-Length")
-                if content_length and int(content_length) > config.MAX_LOGO_IMAGE_BYTES:
-                    raise ImageDownloadError(f"Declared size too large: {content_length} bytes")
-
-                chunks = bytearray()
-                async for chunk in resp.content.iter_chunked(65536):
-                    chunks.extend(chunk)
-                    if len(chunks) > config.MAX_LOGO_IMAGE_BYTES:
-                        raise ImageDownloadError("Exceeded size limit while streaming")
-                return bytes(chunks), content_type
-    except aiohttp.ClientError as e:
-        raise ImageDownloadError(f"Network error during fetch: {e}")
-    except OSError as e:
-        raise ImageDownloadError(f"Security block during fetch: {e}")
+def test_extract_image_candidates_from_issue_and_comments():
+    issue = IssueContext(
+        owner="open-neuromorphic",
+        repo="open-neuromorphic.github.io",
+        number=1,
+        title="Test",
+        body="Logo: ![logo](https://example.com/a.png)",
+        author="alice",
+        labels=[],
+        comments=[GitHubComment(body="Dark logo: https://example.com/b.png", user=GitHubUser(login="bob"))]
+    )
+    candidates = extract_image_candidates(issue)
+    assert [c.candidate_id for c in candidates] == ["img_1", "img_2"]
+    assert [c.source_location for c in candidates] == ["issue_body", "comment_1"]
 
 
-def verify_image_bytes(data: bytes) -> None:
-    try:
-        Image.open(BytesIO(data)).verify()
-    except (UnidentifiedImageError, ValueError, OSError) as e:
-        raise ImageDownloadError(f"Downloaded content is not a valid image: {e}")
+def test_safe_ssrf_resolver_allows_public_and_blocks_internal():
+    async def _run():
+        resolver = SafeSSRFResolver()
+
+        public_entry = [{"host": "140.82.121.4", "port": 443, "family": 2, "proto": 6, "flags": 0}]
+        mixed_entries = [
+            {"host": "10.0.0.5", "port": 443, "family": 2, "proto": 6, "flags": 0},
+            {"host": "93.184.216.34", "port": 443, "family": 2, "proto": 6, "flags": 0},
+        ]
+
+        with patch.object(aiohttp.DefaultResolver, "resolve", AsyncMock(return_value=public_entry)):
+            resolved = await resolver.resolve("github.com", 443, 2)
+            assert len(resolved) == 1
+            assert resolved[0]["host"] == "140.82.121.4"
+
+        with patch.object(aiohttp.DefaultResolver, "resolve", AsyncMock(return_value=mixed_entries)):
+            resolved = await resolver.resolve("example.com", 443, 2)
+            assert [h["host"] for h in resolved] == ["93.184.216.34"]
+
+        for blocked_ip in ("127.0.0.1", "10.0.0.5", "192.168.1.1", "169.254.169.254", "::1"):
+            blocked_entry = [{"host": blocked_ip, "port": 80, "family": 2, "proto": 6, "flags": 0}]
+            with patch.object(aiohttp.DefaultResolver, "resolve", AsyncMock(return_value=blocked_entry)):
+                with pytest.raises(OSError, match="SSRF Attempt detected"):
+                    await resolver.resolve("internal.local", 80, 2)
+
+    asyncio.run(_run())

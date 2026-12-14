@@ -1,6 +1,7 @@
 from pydantic import BaseModel
 from typing import List
 
+
 class BotManifest(BaseModel):
     name: str
     entrypoint: str
@@ -8,6 +9,7 @@ class BotManifest(BaseModel):
     log_file: str
     cogs: List[str]
     dependencies: List[str]
+
 
 BOTS = {
     "onm-scribe": BotManifest(
@@ -23,7 +25,13 @@ BOTS = {
         dependencies=[
             "pipeline/reporting/",
             "pipeline/summarize/",
-            "pipeline/context_engine/"
+            "pipeline/ingest/",
+            "ops/sync_sources.py",
+            "ops/sync_snapshot_docs.py",
+            "templates/prompts/guide_generate.j2",
+            "templates/prompts/monthly_digest_system.j2",
+            "templates/prompts/transcript_summary.j2",
+            "templates/reports/"
         ]
     ),
     "onm-content-ops": BotManifest(
@@ -36,7 +44,8 @@ BOTS = {
             'cogs.menu_content_ops', 'cogs.event_ops'
         ],
         dependencies=[
-            "pipeline/pr_automation/"
+            "pipeline/pr_automation/",
+            "templates/prompts/pr_generate.j2"
         ]
     ),
     "onm-research": BotManifest(
@@ -45,7 +54,7 @@ BOTS = {
         token_env="DISCORD_TOKEN_RESEARCH",
         log_file="logs/onm_research.log",
         cogs=[
-            'cogs.admin', 'cogs.onr_research', 'cogs.menu_research'
+            'cogs.admin', 'cogs.onr_research', 'cogs.menu_research', 'cogs.onm_indent'
         ],
         dependencies=[
             "pipeline/onr/",

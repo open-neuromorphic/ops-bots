@@ -92,7 +92,7 @@ The bot routes opportunistically. `services/llm.py` always attempts to hit the l
 - If the local server is offline, it instantly and silently falls back to the Gemini API.
 - **Vision Exception:** Multimodal requests (e.g., PR image validation) are routed directly to Gemini, bypassing local text-only models.
 
-See `ops/tray_app.py` for the exact `llama-server` invocation parameters used for staging.
+See `ops/tray_app.py` for the exact `llama-server` invocation parameters used for local inference.
 
 ---
 
@@ -110,7 +110,7 @@ See `ops/tray_app.py` for the exact `llama-server` invocation parameters used fo
 
 ## 5. Environment Setup
 
-Configuration is managed via `.env` (secrets) and `bot_config.json` (tuning). Key variables:
+Configuration is managed via `secrets/.env` (secrets) and `bot_config.json` (tuning). Key variables:
 
 | Variable | Purpose |
 |---|---|
@@ -124,4 +124,4 @@ Configuration is managed via `.env` (secrets) and `bot_config.json` (tuning). Ke
 ## 6. Known Limitations & Caveats
 
 - **Fathom Integration is stubbed:** `FathomApiClient` logic currently raises `NotImplementedError`. Transcripts must be supplied manually to the disk schema.
-- **ONR arXiv Scraping Limits:** The arXiv pipeline respects a hard cap on polling to avoid `429 Too Many Requests`. Syncs run on a configured hourly interval.
+- **ONR arXiv Scraping Limits:** The arXiv pipeline respects a hard cap on polling to avoid `429 Too Many Requests`. Scheduled syncs run once daily at the configured `poll_time` and `poll_timezone`.

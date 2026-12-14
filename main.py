@@ -4,35 +4,38 @@ import subprocess
 import time
 from datetime import datetime
 
+from core.manifest import BOTS
+from ops.process_manager import ProcessSupervisor
+
 
 def clear_screen():
     os.system('cls' if os.name == 'nt' else 'clear')
 
 
-def is_systemd_available():
-    if os.name == "nt":
+def _is_pid_file_running(pid_file: str) -> bool:
+    if not os.path.exists(pid_file):
         return False
     try:
-        subprocess.run(["systemctl", "--user", "is-system-running"], stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL)
-        return True
-    except FileNotFoundError:
+        with open(pid_file, "r", encoding="utf-8") as f:
+            pid = int(f.read().strip())
+        return ProcessSupervisor.is_process_running(pid)
+    except (OSError, ValueError):
         return False
 
 
 def launch_all_services():
-    print("\nStarting Master Service Framework via restart.py...")
+    print("\nStarting Master Service Framework via ops/restart.py...")
     subprocess.run([sys.executable, "ops/restart.py"])
 
 
 def stop_all_services():
     print("\nStopping active services...")
-    if is_systemd_available():
-        subprocess.run(["systemctl", "--user", "stop", "onm-bot.service"])
+    if ProcessSupervisor.is_systemd_available():
+        ProcessSupervisor.stop_systemd_service("onm-bot.service")
     else:
-        from restart import kill_process_by_file
-        kill_process_by_file(".bot.pid")
-        kill_process_by_file(".tray.pid")
+        for bot_name in BOTS:
+            ProcessSupervisor.stop_local_process(f".{bot_name}.pid")
+        ProcessSupervisor.stop_local_process(".tray.pid")
     print("Services stopped successfully.")
 
 
@@ -69,15 +72,14 @@ MENU_OPTIONS = [
 
 def display_menu():
     clear_screen()
-    systemd_active = is_systemd_available()
-
-    if systemd_active:
-        res = subprocess.run(["systemctl", "--user", "is-active", "onm-bot.service"], capture_output=True, text=True)
-        service_running = res.stdout.strip() == "active"
-    else:
-        service_running = os.path.exists(".tray.pid")
-
-    bot_running = os.path.exists(".bot.pid")
+    systemd_active = ProcessSupervisor.is_systemd_available()
+    service_running = (
+        ProcessSupervisor.get_systemd_service_status("onm-bot.service")
+        if systemd_active
+        else _is_pid_file_running(".tray.pid")
+    )
+    active_bots = [name for name in BOTS if _is_pid_file_running(f".{name}.pid")]
+    bots_status = ", ".join(active_bots) if active_bots else "NONE"
 
     print("======================================================")
     print("            ONM SYSTEM CENTRAL CONTROL MENU           ")
@@ -85,7 +87,7 @@ def display_menu():
     print(f"  System Status:")
     print(f"    - Running Environment: [{'systemd --user' if systemd_active else 'Legacy PID Tracker'}]")
     print(f"    - Master Service Active: [{'YES' if service_running else 'NO'}]")
-    print(f"    - Discord Bot Active:    [{'YES' if bot_running else 'NO'}]")
+    print(f"    - Active Discord Bots:   [{bots_status}]")
     print("------------------------------------------------------")
     for idx, (label, _) in enumerate(MENU_OPTIONS, 1):
         print(f"{idx:>3}. {label}")
