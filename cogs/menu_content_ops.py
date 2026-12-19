@@ -165,26 +165,9 @@ async def handle_main_screen(interaction: discord.Interaction, session: MenuSess
         attachments=[],
         clear_attachments=True,
         buttons=[
-            ButtonSpec(
-                label="🌐 Website Issues",
-                action="list_repo",
-                payload=config.PROD_REPO_NAME,
-                style=discord.ButtonStyle.primary,
-                row=0,
-            ),
-            ButtonSpec(
-                label="📢 Comms Issues",
-                action="list_repo",
-                payload="communications",
-                style=discord.ButtonStyle.primary,
-                row=0,
-            ),
-            ButtonSpec(
-                label=f"🗂️ Staged Drafts ({draft_count})",
-                action="nav_drafts",
-                style=discord.ButtonStyle.success if draft_count > 0 else discord.ButtonStyle.secondary,
-                row=0,
-            ),
+            ButtonSpec(label="🌐 Website Issues", action="list_repo", payload=config.PROD_REPO_NAME, style=discord.ButtonStyle.primary, row=0),
+            ButtonSpec(label="📢 Comms Issues", action="list_repo", payload="communications", style=discord.ButtonStyle.primary, row=0),
+            ButtonSpec(label=f"🗂️ Staged Drafts ({draft_count})", action="nav_drafts", style=discord.ButtonStyle.success if draft_count > 0 else discord.ButtonStyle.secondary, row=0),
             ButtonSpec(label="❓ Guide", action="guide_show", style=discord.ButtonStyle.secondary, row=1),
             ButtonSpec(label="❌ Close", action="close_session", style=discord.ButtonStyle.danger, row=1),
         ],
@@ -222,15 +205,7 @@ async def handle_nav_drafts(interaction: discord.Interaction, session: MenuSessi
     ]
     for idx, (_, issue_num, _) in enumerate(drafts[:5]):
         if issue_num:
-            buttons.append(
-                ButtonSpec(
-                    label=f"View {_get_number_text(idx)}",
-                    action="view_draft",
-                    payload=str(idx),
-                    style=discord.ButtonStyle.success,
-                    row=1,
-                )
-            )
+            buttons.append(ButtonSpec(label=f"View {_get_number_text(idx)}", action="view_draft", payload=str(idx), style=discord.ButtonStyle.success, row=1))
 
     spec = ScreenSpec(content=content, embed=None, attachments=[], clear_attachments=True, buttons=buttons)
     await update_menu_message(interaction, spec, render_screen(session, spec))
@@ -303,23 +278,9 @@ async def render_issue_list(
         buttons.append(ButtonSpec(label="📩 Also DM Me", action="dm_artifact", style=discord.ButtonStyle.secondary, row=1))
 
     for idx, issue in enumerate(page_issues):
-        buttons.append(
-            ButtonSpec(
-                label=f"View {_get_number_text(idx)}",
-                action="view_issue",
-                payload=str(issue.number),
-                style=discord.ButtonStyle.success,
-                row=2,
-            )
-        )
+        buttons.append(ButtonSpec(label=f"View {_get_number_text(idx)}", action="view_issue", payload=str(issue.number), style=discord.ButtonStyle.success, row=2))
 
-    spec = ScreenSpec(
-        content=content,
-        embed=None,
-        attachments=attachments or [],
-        clear_attachments=True,
-        buttons=buttons,
-    )
+    spec = ScreenSpec(content=content, embed=None, attachments=attachments or [], clear_attachments=True, buttons=buttons)
     await update_menu_message(interaction, spec, render_screen(session, spec))
 
 
@@ -400,14 +361,16 @@ async def handle_view_issue(
     if not issue_num_str:
         return await render_issue_list(interaction, session)
 
-    path = cache_get(f"issues_{repo}.json", subdir="menu_data")
+    path = await asyncio.to_thread(cache_get, f"issues_{repo}.json", "menu_data")
     if path:
         data = CachedIssueList.model_validate_json(await asyncio.to_thread(path.read_text, encoding="utf-8"))
     else:
+        await defer_workspace(interaction)
         data = await fetch_with_cache(f"issues_{repo}", lambda: _fetch_repo_issues(repo), CachedIssueList, 300, True)
 
     issue = next((i for i in data.issues if str(i.number) == str(issue_num_str)), None)
     if not issue:
+        await defer_workspace(interaction)
         data = await fetch_with_cache(f"issues_{repo}", lambda: _fetch_repo_issues(repo), CachedIssueList, 300, True)
         issue = next((i for i in data.issues if str(i.number) == str(issue_num_str)), None)
     if not issue:
@@ -453,36 +416,20 @@ async def handle_view_issue(
 
     if repo == config.PROD_REPO_NAME:
         if not draft:
-            buttons.append(
-                ButtonSpec(label="✨ Generate PR", action="generate_draft", payload=str(issue.number), style=discord.ButtonStyle.success, row=1)
-            )
+            buttons.append(ButtonSpec(label="✨ Generate PR", action="generate_draft", payload=str(issue.number), style=discord.ButtonStyle.success, row=1))
         else:
-            buttons.append(
-                ButtonSpec(label="✅ Publish PR", action="approve_draft", payload=str(issue.number), style=discord.ButtonStyle.success, row=1)
-            )
-            buttons.append(
-                ButtonSpec(label="🔄 Regenerate", action="generate_draft", payload=str(issue.number), style=discord.ButtonStyle.danger, row=1)
-            )
+            buttons.append(ButtonSpec(label="✅ Publish PR", action="approve_draft", payload=str(issue.number), style=discord.ButtonStyle.success, row=1))
+            buttons.append(ButtonSpec(label="🔄 Regenerate", action="generate_draft", payload=str(issue.number), style=discord.ButtonStyle.danger, row=1))
             if draft.discovered_candidates:
-                buttons.append(
-                    ButtonSpec(label="🖼️ Override Images", action="nav_images", payload=str(issue.number), style=discord.ButtonStyle.secondary, row=1)
-                )
+                buttons.append(ButtonSpec(label="🖼️ Override Images", action="nav_images", payload=str(issue.number), style=discord.ButtonStyle.secondary, row=1))
             draft_md = cache_get(f"{draft_id}.md", subdir="pr_drafts")
             if draft_md:
                 session.last_artifact_path = str(draft_md)
                 session.last_artifact_name = f"issue_{issue.number}_draft.md"
                 await session_store.put_async(session.session_id, session)
-                buttons.append(
-                    ButtonSpec(label="📩 DM Draft .md", action="dm_artifact", style=discord.ButtonStyle.secondary, row=2)
-                )
+                buttons.append(ButtonSpec(label="📩 DM Draft .md", action="dm_artifact", style=discord.ButtonStyle.secondary, row=2))
 
-    spec = ScreenSpec(
-        content=content,
-        embed=None,
-        attachments=attachments or [],
-        clear_attachments=True,
-        buttons=buttons,
-    )
+    spec = ScreenSpec(content=content, embed=None, attachments=attachments or [], clear_attachments=True, buttons=buttons)
     await update_menu_message(interaction, spec, render_screen(session, spec))
 
 
@@ -613,25 +560,8 @@ async def handle_nav_images(interaction: discord.Interaction, session: MenuSessi
     for idx, c in enumerate(draft.discovered_candidates[:8]):
         row = 1 if idx < 4 else 2
         is_sel = c.candidate_id in selected
-        buttons.append(
-            ButtonSpec(
-                label=f"{'✓ ' if is_sel else ''}{c.candidate_id}",
-                action="img_toggle",
-                payload=f"{issue_str}:{c.candidate_id}",
-                style=discord.ButtonStyle.primary if is_sel else discord.ButtonStyle.secondary,
-                row=row,
-            )
-        )
-    buttons.append(
-        ButtonSpec(
-            label="🚀 Apply & Update Staging",
-            action="img_apply",
-            payload=str(issue_str),
-            style=discord.ButtonStyle.success,
-            row=3,
-            disabled=(len(selected) == 0),
-        )
-    )
+        buttons.append(ButtonSpec(label=f"{'✓ ' if is_sel else ''}{c.candidate_id}", action="img_toggle", payload=f"{issue_str}:{c.candidate_id}", style=discord.ButtonStyle.primary if is_sel else discord.ButtonStyle.secondary, row=row))
+    buttons.append(ButtonSpec(label="🚀 Apply & Update Staging", action="img_apply", payload=str(issue_str), style=discord.ButtonStyle.success, row=3, disabled=(len(selected) == 0)))
 
     spec = ScreenSpec(content=content, embed=None, attachments=[], clear_attachments=True, buttons=buttons)
     await update_menu_message(interaction, spec, render_screen(session, spec))

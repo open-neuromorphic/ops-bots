@@ -7,7 +7,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 logger = logging.getLogger(__name__)
 
@@ -35,24 +35,41 @@ class MetaLoadError(RuntimeError):
     """Raised in strict mode when an existing meta JSON file fails parsing or validation."""
 
 
+def normalize_thread_status(raw_status: Any) -> ThreadStatus:
+    """Normalizes supported status aliases or raises ValueError for invalid values."""
+    if not isinstance(raw_status, str) or not raw_status.strip():
+        raise ValueError(f"Empty thread status; expected one of {VALID_THREAD_STATUSES}.")
+    normalized = _STATUS_ALIASES.get(raw_status.strip().lower())
+    if normalized is None:
+        raise ValueError(f"Invalid thread status {raw_status!r}; expected one of {VALID_THREAD_STATUSES}.")
+    return normalized
+
+
 class ThreadHistoryNote(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
     date: str
     note: str
-    source_entry: str
+    source_entry: str = ""
 
 
 class ThreadEntry(BaseModel):
-    model_config = ConfigDict(validate_assignment=True)
+    model_config = ConfigDict(validate_assignment=True, extra="allow")
 
     title: str
-    category: Literal["engineering", "governance", "communications", "other"] = "other"
+    category: str = "other"
     status: ThreadStatus = "active"
     summary: str = ""
     history: List[ThreadHistoryNote] = Field(default_factory=list)
-    last_updated: str
-    last_updated_by_run: str
+    last_updated: str = ""
+    last_updated_by_run: str = ""
     related_entities: List[str] = Field(default_factory=list)
     confidentiality_note: Optional[str] = None
+
+    @field_validator("status", mode="before")
+    @classmethod
+    def _coerce_status(cls, v: Any) -> ThreadStatus:
+        return normalize_thread_status(v)
 
 
 class VerificationStatus(str, Enum):
@@ -62,6 +79,8 @@ class VerificationStatus(str, Enum):
 
 
 class EntityEntry(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
     canonical_name: str = ""
     discord_handles: List[str] = Field(default_factory=list)
     fathom_names: List[str] = Field(default_factory=list)
@@ -104,16 +123,6 @@ def atomic_write_text(path: Path, text: str) -> None:
 
 def atomic_write_json(path: Path, data: Any) -> None:
     atomic_write_text(path, json.dumps(data, indent=2, ensure_ascii=False))
-
-
-def normalize_thread_status(raw_status: Any) -> ThreadStatus:
-    """Normalizes supported status aliases or raises ValueError for invalid values."""
-    if not isinstance(raw_status, str) or not raw_status.strip():
-        raise ValueError(f"Empty thread status; expected one of {VALID_THREAD_STATUSES}.")
-    normalized = _STATUS_ALIASES.get(raw_status.strip().lower())
-    if normalized is None:
-        raise ValueError(f"Invalid thread status {raw_status!r}; expected one of {VALID_THREAD_STATUSES}.")
-    return normalized
 
 
 def _strip_trailing_commas(raw: str) -> str:

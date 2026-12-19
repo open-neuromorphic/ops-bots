@@ -1,3 +1,4 @@
+import asyncio
 import os
 import json
 import re
@@ -6,6 +7,7 @@ from datetime import datetime, timezone
 from typing import Callable, Awaitable
 import config
 from models.library import TIER_RANKS
+from models.meta import atomic_write_text
 from context_engine.library_index import ContextLibrary
 from context_engine.sources.github_source import fetch_github_content
 from context_engine.sources.transcript_source import fetch_transcripts
@@ -60,7 +62,7 @@ def _get_entity_glossary_xml(max_tier: str = "ec") -> str:
         return "<entity_glossary />"
 
     raw = path.read_text(encoding="utf-8")
-    raw = re.sub(r',\s*([\]}])', r'\1', raw)
+    raw = re.sub(r",\s*([\]}])", r"\1", raw)
     try:
         parsed = json.loads(raw)
         sanitized = {}
@@ -71,6 +73,7 @@ def _get_entity_glossary_xml(max_tier: str = "ec") -> str:
             entry_copy = dict(v)
             entry_copy.pop("verification_token", None)
             entry_copy.pop("verification_status", None)
+            entry_copy.pop("pending_social_links", None)
             if max_tier != "ec":
                 entry_copy.pop("notes", None)
             sanitized[k] = entry_copy
@@ -94,6 +97,36 @@ def _prune_old_bundles(out_dir: Path, max_tier: str, keep: int = 5) -> int:
         except OSError:
             pass
     return removed
+
+
+def _read_and_redact_discord(
+    lib: ContextLibrary, keys: list[str], since: str | None, profile: str, max_tier: str
+) -> tuple[str, int]:
+    content, doc_count = fetch_discord_history(lib, keys, since, profile, max_tier=max_tier)
+    if not content.strip():
+        return "", 0
+    safe_content, _ = scan_and_redact(content)
+    return safe_content, doc_count
+
+
+def _read_and_redact_transcripts(
+    lib: ContextLibrary, tags: str, since: str | None, profile: str, max_tier: str
+) -> tuple[str, int]:
+    content, count = fetch_transcripts(lib, tags=tags, since=since, profile=profile, max_tier=max_tier)
+    if not content.strip():
+        return "", 0
+    safe_content, _ = scan_and_redact(content)
+    return safe_content, count
+
+
+def _write_bundle_and_prune(out_dir: Path, max_tier: str, final_str: str) -> tuple[str, int]:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    out_path = out_dir / f"onm_context_{max_tier}_{ts}.xml"
+    atomic_write_text(out_path, final_str)
+    size_bytes = out_path.stat().st_size
+    _prune_old_bundles(out_dir, max_tier=max_tier, keep=5)
+    return str(out_path), size_bytes
 
 
 async def build_bundle(
@@ -125,51 +158,57 @@ async def build_bundle(
     step_idx = 0
 
     if args.discord:
-        if progress_cb: await progress_cb(step_idx, "🟦")
+        if progress_cb:
+            await progress_cb(step_idx, "🟦")
         keys = [args.discord] if args.discord != "all" else ["all"]
-        discord_content, doc_count = fetch_discord_history(
-            lib, keys, since_date_str, args.profile, max_tier=max_tier
+        safe_content, doc_count = await asyncio.to_thread(
+            _read_and_redact_discord, lib, keys, since_date_str, args.profile, max_tier
         )
-        if discord_content.strip():
-            safe_content, _ = scan_and_redact(discord_content)
+        if safe_content:
             content_chunks.append(f"<discord_channels>\n{safe_content}\n</discord_channels>")
             stats.append(f"    <discord_months>{doc_count}</discord_months>")
-        if progress_cb: await progress_cb(step_idx, "🟩")
+        if progress_cb:
+            await progress_cb(step_idx, "🟩")
         step_idx += 1
 
     if args.transcripts:
-        if progress_cb: await progress_cb(step_idx, "🟦")
-        transcript_content, count = fetch_transcripts(
-            lib, tags=args.transcripts, since=since_date_str, profile=args.profile, max_tier=max_tier
+        if progress_cb:
+            await progress_cb(step_idx, "🟦")
+        safe_content, count = await asyncio.to_thread(
+            _read_and_redact_transcripts, lib, args.transcripts, since_date_str, args.profile, max_tier
         )
-        if transcript_content.strip():
-            safe_content, _ = scan_and_redact(transcript_content)
+        if safe_content:
             content_chunks.append(f"<meeting_transcripts>\n{safe_content}\n</meeting_transcripts>")
             stats.append(f"    <transcripts>{count}</transcripts>")
-        if progress_cb: await progress_cb(step_idx, "🟩")
+        if progress_cb:
+            await progress_cb(step_idx, "🟩")
         step_idx += 1
 
     if args.github:
-        if progress_cb: await progress_cb(step_idx, "🟦")
+        if progress_cb:
+            await progress_cb(step_idx, "🟦")
         gh_mode = args.github_mode
         gh_content, count = await fetch_github_content(
             args.github, mode=gh_mode, since_dt=since_dt, max_tier=max_tier
         )
         if gh_content.strip():
-            safe_content, _ = scan_and_redact(gh_content)
+            safe_content, _ = await asyncio.to_thread(scan_and_redact, gh_content)
             content_chunks.append(safe_content)
             stats.append(f"    <github_repos>{count}</github_repos>")
-        if progress_cb: await progress_cb(step_idx, "🟩")
+        if progress_cb:
+            await progress_cb(step_idx, "🟩")
         step_idx += 1
 
-    if progress_cb: await progress_cb(step_idx, "🟦")
+    if progress_cb:
+        await progress_cb(step_idx, "🟦")
 
     doc.append("  <statistics>")
     doc.extend(stats)
     doc.append("  </statistics>")
     doc.append("</metadata>\n")
 
-    doc.append(_get_entity_glossary_xml(max_tier=max_tier) + "\n")
+    glossary_xml = await asyncio.to_thread(_get_entity_glossary_xml, max_tier)
+    doc.append(glossary_xml + "\n")
 
     state_map = await _build_active_governance_map(max_tier=max_tier)
     if state_map:
@@ -181,19 +220,12 @@ async def build_bundle(
 
     doc.append("</onm_context_bundle>")
 
-    final_str = "\n".join(doc).replace('\r\n', '\n')
+    final_str = "\n".join(doc).replace("\r\n", "\n")
+    out_dir = Path(config.ARTIFACTS_DIR) / "bundles"
+    out_filepath, size_bytes = await asyncio.to_thread(_write_bundle_and_prune, out_dir, max_tier, final_str)
 
-    out_dir = os.path.join(config.ARTIFACTS_DIR, "bundles")
-    os.makedirs(out_dir, exist_ok=True)
-    ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-    out_filepath = os.path.join(out_dir, f"onm_context_{max_tier}_{ts}.xml")
-
-    with open(out_filepath, "w", encoding="utf-8") as f:
-        f.write(final_str)
-
-    size_bytes = os.path.getsize(out_filepath)
-    _prune_old_bundles(Path(out_dir), max_tier=max_tier, keep=5)
-    if progress_cb: await progress_cb(step_idx, "🟩")
+    if progress_cb:
+        await progress_cb(step_idx, "🟩")
     return final_str, out_filepath, size_bytes
 
 
@@ -201,7 +233,7 @@ async def get_or_create_global_bundle(lib: ContextLibrary, force_rebuild: bool =
     cache_path = cache_get("latest_compact_bundle.xml", subdir="bundles")
 
     if cache_path and not force_rebuild and not is_expired(cache_path, 12 * 3600):
-        return cache_path.read_text(encoding="utf-8")
+        return await asyncio.to_thread(cache_path.read_text, encoding="utf-8")
 
     req = ContextBuildRequest(
         profile="compact",
@@ -216,5 +248,5 @@ async def get_or_create_global_bundle(lib: ContextLibrary, force_rebuild: bool =
     )
 
     content, _, _ = await build_bundle(req, caller_name="System Cache (Auto-Rebuild)", lib=lib)
-    cache_put("latest_compact_bundle.xml", content, subdir="bundles")
+    await asyncio.to_thread(cache_put, "latest_compact_bundle.xml", content, "bundles")
     return content

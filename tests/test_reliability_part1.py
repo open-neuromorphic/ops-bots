@@ -16,6 +16,7 @@ from models.meta import (
     load_entity_glossary,
     load_review_queue,
     load_threads_ledger,
+    save_threads_ledger,
 )
 from pipeline.summarize.monthly_digest import ProposedLedgerUpdate
 from services.state_store import TypedStateStore
@@ -32,6 +33,31 @@ def test_thread_entry_and_proposed_update_enforce_status_enum():
     entry = ThreadEntry(title="ONR", status="active", last_updated="2026-12-01", last_updated_by_run="seed")
     with pytest.raises(ValidationError):
         entry.status = "bogus_status"
+
+
+def test_threads_ledger_accepts_custom_category_and_preserves_extra_fields(tmp_path):
+    ledger_path = tmp_path / "threads_ledger.json"
+    ledger_path.write_text(
+        json.dumps({
+            "funding": {
+                "title": "Funding Strategy",
+                "category": "financial-sustainability",
+                "status": "in_progress",
+                "owner": "ec",
+                "last_updated": "2026-12-01",
+                "last_updated_by_run": "bootstrap",
+            }
+        }),
+        encoding="utf-8",
+    )
+    loaded = load_threads_ledger(ledger_path, strict=True)
+    assert loaded["funding"].category == "financial-sustainability"
+    assert loaded["funding"].status == "active"
+
+    save_threads_ledger(ledger_path, loaded)
+    raw_saved = json.loads(ledger_path.read_text(encoding="utf-8"))
+    assert raw_saved["funding"]["category"] == "financial-sustainability"
+    assert raw_saved["funding"]["owner"] == "ec"
 
 
 def test_apply_review_decision_refuses_corrupt_ledger_and_normalizes_aliases(tmp_path):

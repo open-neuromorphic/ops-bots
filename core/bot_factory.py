@@ -3,12 +3,14 @@ from discord.ext import commands
 import os
 import sys
 import logging
+from services.http import close_session
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
 )
 logger = logging.getLogger("ONMBot")
+
 
 class ONMBot(commands.Bot):
     def __init__(self, initial_extensions: list[str], **kwargs):
@@ -40,6 +42,13 @@ class ONMBot(commands.Bot):
     async def on_ready(self):
         logger.info(f"Logged in as {self.user.name} (ID: {self.user.id})")
         logger.info("Bot is ready.\n------")
+
+    async def close(self):
+        try:
+            await close_session()
+        except Exception as e:
+            logger.debug(f"Error closing shared HTTP session: {e}")
+        await super().close()
 
     async def on_app_command_error(self, interaction: discord.Interaction, error: discord.app_commands.AppCommandError):
         if isinstance(error, discord.app_commands.NoPrivateMessage):

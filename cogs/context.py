@@ -1,3 +1,4 @@
+import asyncio
 import discord
 from discord.ext import commands
 from discord import app_commands
@@ -18,6 +19,7 @@ from utils.checks import (
     resolve_member,
 )
 from utils.discord_utils import send_report, report_error, ProgressIndicator
+from utils.menu_framework import prepare_workspace_attachment
 from utils.time_utils import parse_since_utc
 
 logger = logging.getLogger(__name__)
@@ -112,12 +114,24 @@ class ContextEngineCog(commands.GroupCog, group_name="onm-context", group_descri
             else:
                 await interaction.edit_original_response(
                     content=f"✅ Bundle built (`{req.max_tier}`, {size_kb:.1f} KB). Uploading to DMs...")
-                file = discord.File(filepath)
-                await interaction.user.send(
-                    content=f"Here is your Context Engine Bundle (`{req.max_tier}`):",
-                    file=file,
-                )
-                await interaction.edit_original_response(content=f"✅ `{req.max_tier}` bundle delivered to your DMs.")
+                file_obj, final_name, was_gz, attach_err = await prepare_workspace_attachment(filepath)
+                if not file_obj:
+                    return await interaction.edit_original_response(
+                        content=f"⚠️ Bundle saved to host at `{filepath}` ({size_kb:.1f} KB), but could not upload: {attach_err}"
+                    )
+                note = " (gzip-compressed)" if was_gz else ""
+                try:
+                    await interaction.user.send(
+                        content=f"Here is your Context Engine Bundle (`{req.max_tier}`{note}):",
+                        file=file_obj,
+                    )
+                    await interaction.edit_original_response(
+                        content=f"✅ `{req.max_tier}` bundle (`{final_name}`) delivered to your DMs."
+                    )
+                except discord.Forbidden:
+                    await interaction.edit_original_response(
+                        content=f"❌ Bundle saved on host (`{filepath}`), but I couldn't DM you. Enable server DMs or use `deliver:save-only`."
+                    )
         except Exception as e:
             await report_error(interaction, e, "Error during bundle build")
 
@@ -142,7 +156,7 @@ class ContextEngineCog(commands.GroupCog, group_name="onm-context", group_descri
     @require_clearance("ec_admin", guild_only=False)
     async def thread_status(self, interaction: discord.Interaction, thread_id: str = None):
         try:
-            ledger = load_threads_ledger(Path(config.META_DIR) / "threads_ledger.json")
+            ledger = await asyncio.to_thread(load_threads_ledger, Path(config.META_DIR) / "threads_ledger.json")
             if not ledger:
                 return await interaction.response.send_message("❌ Threads ledger not initialized or empty.",
                                                                ephemeral=True)
@@ -169,7 +183,7 @@ class ContextEngineCog(commands.GroupCog, group_name="onm-context", group_descri
     @require_any_clearance("ec_admin", "onr_dev", guild_only=False)
     async def who_is(self, interaction: discord.Interaction, name: str):
         try:
-            glossary = load_entity_glossary(Path(config.META_DIR) / "entity_glossary.json")
+            glossary = await asyncio.to_thread(load_entity_glossary, Path(config.META_DIR) / "entity_glossary.json")
             if not glossary:
                 return await interaction.response.send_message("❌ Glossary not initialized.", ephemeral=True)
 

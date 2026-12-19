@@ -30,6 +30,8 @@ except ValueError:
 from gi.repository import GLib, Gtk
 
 TRAY_PID_FILE = ".tray.pid"
+CRASH_RESTART_MAX = 3
+CRASH_RESTART_WINDOW_SECONDS = 300.0
 
 LLAMA_SERVER_CMD = [
     os.path.expanduser(config.LLAMA_SERVER_BIN),
@@ -57,6 +59,8 @@ class BotTrayApp:
         self.llama_process = None
         self.icon_dir = os.path.join(tempfile.gettempdir(), "onm_bot_icons")
         self._shutting_down = False
+        self._should_be_running: set[str] = set()
+        self._restart_timestamps: dict[str, list[float]] = {}
         self.autostart = autostart and os.getenv("ONM_TRAY_NO_AUTOSTART", "").lower() not in ("1", "true", "yes")
 
         load_dotenv(os.path.join("secrets", ".env"))
@@ -108,7 +112,63 @@ class BotTrayApp:
 
     def stop_all_bots(self, *args):
         for bot_key in BOTS:
-            self.stop_bot(bot_key)
+            self._should_be_running.discard(bot_key)
+
+        if os.name == "nt":
+            for bot_key in BOTS:
+                self.stop_bot(bot_key)
+            return
+
+        # Signal all running bots in parallel so shutdown finishes well within systemd TimeoutStopSec.
+        targets: list[tuple[str, str, int, str]] = []
+        for bot_key, manifest in BOTS.items():
+            pid_file = self._get_pid_file(bot_key)
+            if not os.path.exists(pid_file):
+                continue
+            try:
+                with open(pid_file, "r", encoding="utf-8") as f:
+                    pid = int(f.read().strip())
+                if ProcessSupervisor.is_process_running(pid, expected_cmd=manifest.entrypoint):
+                    os.kill(pid, signal.SIGTERM)
+                    targets.append((bot_key, pid_file, pid, manifest.entrypoint))
+                else:
+                    os.remove(pid_file)
+            except (OSError, ValueError):
+                try:
+                    os.remove(pid_file)
+                except OSError:
+                    pass
+
+        deadline = time.monotonic() + 4.0
+        while targets and time.monotonic() < deadline:
+            still_running = []
+            for bot_key, pid_file, pid, entry in targets:
+                if ProcessSupervisor.is_process_running(pid, expected_cmd=entry):
+                    still_running.append((bot_key, pid_file, pid, entry))
+                elif os.path.exists(pid_file):
+                    try:
+                        os.remove(pid_file)
+                    except OSError:
+                        pass
+            targets = still_running
+            if targets:
+                time.sleep(0.1)
+
+        for _, pid_file, pid, entry in targets:
+            if ProcessSupervisor.is_process_running(pid, expected_cmd=entry):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                    ProcessSupervisor._reap_if_child(pid)
+                except OSError:
+                    pass
+            if os.path.exists(pid_file):
+                try:
+                    os.remove(pid_file)
+                except OSError:
+                    pass
+
+        bot_states = {key: self.is_bot_running(key) for key in BOTS}
+        GLib.idle_add(self._update_ui_state, bot_states, self.is_ai_running())
 
     def _write_tray_pid(self):
         with open(TRAY_PID_FILE, "w", encoding="utf-8") as f:
@@ -140,13 +200,17 @@ class BotTrayApp:
     def _generate_native_icons(self):
         os.makedirs(self.icon_dir, exist_ok=True)
 
-        def render(bot_on, ai_on, filename):
+        def render(bot_state: str, ai_on: bool, filename: str):
             size = 256
             image = Image.new("RGBA", (size, size), color=(0, 0, 0, 0))
             draw = ImageDraw.Draw(image)
 
-            bot_color = (67, 160, 71, 255) if bot_on else (229, 57, 53, 255)
-            draw.chord([32, 32, 224, 224], 90, 270, fill=bot_color)
+            bot_colors = {
+                "on": (67, 160, 71, 255),
+                "warn": (251, 140, 0, 255),
+                "off": (229, 57, 53, 255),
+            }
+            draw.chord([32, 32, 224, 224], 90, 270, fill=bot_colors[bot_state])
 
             ai_color = (33, 150, 243, 255) if ai_on else (158, 158, 158, 255)
             draw.chord([32, 32, 224, 224], 270, 90, fill=ai_color)
@@ -154,10 +218,9 @@ class BotTrayApp:
             out_path = os.path.join(self.icon_dir, f"{filename}.png")
             image.resize((64, 64), Image.Resampling.LANCZOS).save(out_path)
 
-        render(True, True, "bot_on_ai_on")
-        render(True, False, "bot_on_ai_off")
-        render(False, True, "bot_off_ai_on")
-        render(False, False, "bot_off_ai_off")
+        for b_state in ("on", "warn", "off"):
+            render(b_state, True, f"bot_{b_state}_ai_on")
+            render(b_state, False, f"bot_{b_state}_ai_off")
 
     def open_log_terminal(self, log_file: str):
         log_path = os.path.abspath(log_file)
@@ -258,19 +321,52 @@ class BotTrayApp:
 
         self.menu.show_all()
 
+    def check_and_supervise_once(self) -> tuple[dict[str, bool], bool]:
+        bot_states = {key: self.is_bot_running(key) for key in BOTS}
+        now = time.monotonic()
+        for key in list(self._should_be_running):
+            if bot_states.get(key) or self._shutting_down:
+                continue
+            recent = [t for t in self._restart_timestamps.get(key, []) if (now - t) < CRASH_RESTART_WINDOW_SECONDS]
+            if len(recent) < CRASH_RESTART_MAX:
+                recent.append(now)
+                self._restart_timestamps[key] = recent
+                print(f"⚠️ Bot '{key}' exited unexpectedly; auto-restarting ({len(recent)}/{CRASH_RESTART_MAX})...")
+                self.start_bot(key)
+                bot_states[key] = True
+            else:
+                self._restart_timestamps[key] = recent
+                self._should_be_running.discard(key)
+                print(
+                    f"❌ Bot '{key}' hit crash-loop limit ({CRASH_RESTART_MAX} restarts in "
+                    f"{int(CRASH_RESTART_WINDOW_SECONDS)}s); leaving stopped until restarted manually."
+                )
+        return bot_states, self.is_ai_running()
+
     def _monitor_processes(self):
         while not self._shutting_down:
-            bot_states = {key: self.is_bot_running(key) for key in BOTS}
-            ai_running = self.is_ai_running()
+            bot_states, ai_running = self.check_and_supervise_once()
             GLib.idle_add(self._update_ui_state, bot_states, ai_running)
             time.sleep(3)
 
     def _update_ui_state(self, bot_states: dict, ai_running: bool):
-        any_bot_running = any(bot_states.values())
-        icon_name = f"bot_{'on' if any_bot_running else 'off'}_ai_{'on' if ai_running else 'off'}"
+        configured = [key for key in BOTS if self._has_bot_token(key)] or list(BOTS.keys())
+        running_count = sum(1 for key in configured if bot_states.get(key))
+        total_count = len(configured)
+
+        if running_count == 0:
+            bot_state_key = "off"
+            bot_str = "ALL OFF"
+        elif running_count < total_count:
+            bot_state_key = "warn"
+            bot_str = f"{running_count}/{total_count} BOTS!"
+        else:
+            bot_state_key = "on"
+            bot_str = f"{running_count}/{total_count} BOTS"
+
+        icon_name = f"bot_{bot_state_key}_ai_{'on' if ai_running else 'off'}"
         self.indicator.set_icon_full(icon_name, "ONM Bot")
 
-        bot_str = "BOTS ON" if any_bot_running else "ALL OFF"
         ai_str = "AI" if ai_running else "OFF"
         self.indicator.set_label(f"{bot_str} | {ai_str}", "ONM Bot")
 
@@ -290,6 +386,7 @@ class BotTrayApp:
         return False
 
     def start_bot(self, bot_name: str):
+        self._should_be_running.add(bot_name)
         if self.is_bot_running(bot_name):
             return
         manifest = BOTS.get(bot_name)
@@ -314,6 +411,7 @@ class BotTrayApp:
         GLib.idle_add(self._update_ui_state, bot_states, self.is_ai_running())
 
     def stop_bot(self, bot_name: str):
+        self._should_be_running.discard(bot_name)
         manifest = BOTS.get(bot_name)
         ProcessSupervisor.stop_local_process(
             self._get_pid_file(bot_name),

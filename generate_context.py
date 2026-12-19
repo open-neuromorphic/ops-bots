@@ -247,7 +247,7 @@ STACK & ARCHITECTURE:
   - `onm-scribe` (`run_onm_scribe.py`): server analytics/reporting (`pipeline/reporting/`) + AI Context Engine (`context_engine/`, `pipeline/summarize/`).
   - `onm-content-ops` (`run_onm_content_ops.py`): GitHub issues & Hugo website PR automation (`pipeline/pr_automation/`) + calendar/Discord event sync (`cogs/event_ops.py`).
   - `onm-research` (`run_onm_research.py`): ONR arXiv scraper, voting/thread state machine, weekly digest & handoffs (`pipeline/onr/`, `services/arxiv.py`).
-- LLM routing (`services/llm.py`): local `llama.cpp` first (`http://127.0.0.1:8080`) with silent fallback to Gemini API; multimodal/vision requests route directly to Gemini.
+- LLM routing (`services/llm.py`): `TaskType.STRONG` and multimodal/vision requests route directly to Gemini (with model fallback chain) when `GEMINI_API_KEY` is set; `TaskType.FAST` tries local `llama.cpp` (`http://127.0.0.1:8080`) first with silent fallback to Gemini.
 - External data dir (`config.LIBRARY_BASE_DIR`, default `~/Documents/onm-library`): `sources/`, `artifacts/`, `meta/` (`entity_glossary.json`, `threads_ledger.json`, `pending_review.json`), `cache/` (volatile), `state/` (persistent).
 
 RULES:

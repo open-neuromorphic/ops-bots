@@ -204,12 +204,12 @@ async def push_draft_via_git(branch_name: str, files: list[FileWrite], commit_ms
                     subprocess.run(list(args), cwd=str(repo_path), check=True, stderr=stderr, stdout=stdout)
 
                 push_token = config.GITHUB_TOKEN_BOT or config.GITHUB_TOKEN
-                staging_url = f"https://x-access-token:{push_token}@github.com/{staging_owner}/{staging_repo}.git"
+                clean_staging_url = f"https://github.com/{staging_owner}/{staging_repo}.git"
 
                 try:
-                    _run("git", "remote", "add", "staging", staging_url, hide_output=True)
+                    _run("git", "remote", "add", "staging", clean_staging_url, hide_output=True)
                 except subprocess.CalledProcessError:
-                    _run("git", "remote", "set-url", "staging", staging_url, hide_output=True)
+                    _run("git", "remote", "set-url", "staging", clean_staging_url, hide_output=True)
 
                 _run("git", "fetch", "origin")
                 _run("git", "checkout", "main")
@@ -230,10 +230,21 @@ async def push_draft_via_git(branch_name: str, files: list[FileWrite], commit_ms
 
                 if status.stdout.strip():
                     _run("git", "-c", "user.name=ONM Bot", "-c", "user.email=bot@open-neuromorphic.org", "commit", "-m", commit_msg)
-                    push_process = subprocess.run(["git", "push", "-f", "staging", branch_name], cwd=str(repo_path), capture_output=True, text=True)
+                    basic_auth = (
+                        base64.b64encode(f"x-access-token:{push_token}".encode("utf-8")).decode("ascii")
+                        if push_token
+                        else None
+                    )
+                    # Pass auth ephemerally per push command so credentials are never written to .git/config.
+                    push_cmd = ["git"]
+                    if basic_auth:
+                        push_cmd.extend(["-c", f"http.https://github.com/.extraheader=AUTHORIZATION: basic {basic_auth}"])
+                    push_cmd.extend(["push", "-f", "staging", branch_name])
+                    push_process = subprocess.run(push_cmd, cwd=str(repo_path), capture_output=True, text=True)
                     if push_process.returncode != 0:
                         err_msg = push_process.stderr
                         if push_token: err_msg = err_msg.replace(push_token, "[REDACTED_TOKEN]")
+                        if basic_auth: err_msg = err_msg.replace(basic_auth, "[REDACTED_TOKEN]")
                         if config.GITHUB_TOKEN: err_msg = err_msg.replace(config.GITHUB_TOKEN, "[REDACTED_TOKEN]")
                         raise RuntimeError(f"Git push failed (code {push_process.returncode}):\n{err_msg}")
             finally:
