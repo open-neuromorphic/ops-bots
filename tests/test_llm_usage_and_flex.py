@@ -131,3 +131,47 @@ def test_model_override_does_not_silently_fallback_to_weaker_model(tmp_path, mon
 
     assert len(calls) == 1
     assert "gemini-4-neon" in calls[0]
+
+
+def test_route_with_retry_backoff_callback_and_cancellable_sleep(tmp_path, monkeypatch):
+    llm.clear_model_cooldowns()
+    monkeypatch.setattr(config, "STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setattr(config, "GEMINI_API_KEY", "test-key")
+
+    req = LLMRequest(task_type="strong", prompt="Hi", model_override="gemini-4-neon", service_tier="flex")
+    retry_events = []
+
+    async def on_retry(attempt, total, wait_s, err):
+        retry_events.append((attempt, total, wait_s, err.status))
+
+    responses = [
+        _FakeResp(503, text_data='{"error": {"code": 503, "message": "High demand"}}'),
+        _FakeResp(200, json_data={"serviceTier": "flex", "candidates": [{"content": {"parts": [{"text": "OK"}]}}]}),
+    ]
+    fake_session = MagicMock(post=MagicMock(side_effect=lambda *a, **kw: responses.pop(0)))
+
+    with patch("services.llm.get_session", AsyncMock(return_value=fake_session)), \
+         patch("services.llm._sleep_cancellable", AsyncMock(return_value=False)):
+        resp = asyncio.run(
+            llm.route_with_retry(req, max_attempts=3, backoff_schedule=(20.0, 45.0), retry_cb=on_retry)
+        )
+
+    assert resp.content == "OK"
+    assert retry_events == [(1, 3, 20.0, 503)]
+
+    async def _test_cancel():
+        cancel_ev = asyncio.Event()
+        err_session = MagicMock(
+            post=MagicMock(return_value=_FakeResp(503, text_data='{"error": {"code": 503, "message": "Busy"}}'))
+        )
+
+        async def cancel_soon(attempt, total, wait_s, err):
+            cancel_ev.set()
+
+        with patch("services.llm.get_session", AsyncMock(return_value=err_session)):
+            with pytest.raises(llm.LLMRequestCancelled):
+                await llm.route_with_retry(
+                    req, max_attempts=3, backoff_schedule=(30.0,), retry_cb=cancel_soon, cancel_event=cancel_ev
+                )
+
+    asyncio.run(_test_cancel())

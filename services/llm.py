@@ -5,7 +5,7 @@ import re
 import time
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence
 import aiohttp
 from pydantic import BaseModel
 
@@ -38,6 +38,10 @@ class LLMResponse(BaseModel):
     estimated_cost_usd: float = 0.0
 
 
+class LLMRequestCancelled(RuntimeError):
+    """Raised when a caller cancels an in-flight retry/backoff sleep."""
+
+
 class GeminiAPIError(RuntimeError):
     def __init__(
         self,
@@ -57,6 +61,20 @@ class GeminiAPIError(RuntimeError):
 
 def clear_model_cooldowns() -> None:
     _model_cooldown_until.clear()
+
+
+async def _sleep_cancellable(seconds: float, cancel_event: asyncio.Event | None) -> bool:
+    """Sleeps up to `seconds`. Returns True if interrupted by cancel_event."""
+    if seconds <= 0:
+        return bool(cancel_event and cancel_event.is_set())
+    if cancel_event is None:
+        await asyncio.sleep(seconds)
+        return False
+    try:
+        await asyncio.wait_for(cancel_event.wait(), timeout=seconds)
+        return True
+    except asyncio.TimeoutError:
+        return False
 
 
 def resolve_thinking_level(model: str, requested: Optional[str], task_type: str) -> str:
@@ -429,8 +447,17 @@ async def route(request: LLMRequest) -> LLMResponse:
         raise e
 
 
-async def route_with_retry(request: LLMRequest, max_attempts: int = 3) -> LLMResponse:
+async def route_with_retry(
+    request: LLMRequest,
+    max_attempts: int = 3,
+    *,
+    backoff_schedule: Sequence[float] | None = None,
+    retry_cb: Callable[[int, int, float, Exception], Awaitable[None]] | None = None,
+    cancel_event: asyncio.Event | None = None,
+) -> LLMResponse:
     for attempt in range(max_attempts):
+        if cancel_event and cancel_event.is_set():
+            raise LLMRequestCancelled("Cancelled before LLM attempt.")
         try:
             return await route(request)
         except GeminiAPIError as e:
@@ -442,16 +469,29 @@ async def route_with_retry(request: LLMRequest, max_attempts: int = 3) -> LLMRes
                     for m in get_gemini_model_chain(request.task_type)
                 ):
                     raise e
-            wait_time = min(e.retry_after or (5.0 * (2 ** attempt)), 65.0)
+            if backoff_schedule:
+                sched = float(backoff_schedule[min(attempt, len(backoff_schedule) - 1)])
+                wait_time = min(max(e.retry_after or 0.0, sched), 180.0)
+            else:
+                wait_time = min(e.retry_after or (5.0 * (2 ** attempt)), 65.0)
             logger.warning(
                 f"Gemini busy (last HTTP {e.status}). Retrying in {wait_time:.1f}s (Attempt {attempt + 1}/{max_attempts})..."
             )
-            await asyncio.sleep(wait_time)
-        except ValueError:
+            if retry_cb:
+                await retry_cb(attempt + 1, max_attempts, wait_time, e)
+            if await _sleep_cancellable(wait_time, cancel_event):
+                raise LLMRequestCancelled("Cancelled while waiting to retry Gemini.")
+        except (ValueError, LLMRequestCancelled):
             raise
         except Exception as e:
             if attempt == max_attempts - 1:
                 raise e
-            wait_time = 3 ** attempt
-            logger.warning(f"LLM Error: {e}. Retrying in {wait_time}s...")
-            await asyncio.sleep(wait_time)
+            if backoff_schedule:
+                wait_time = min(float(backoff_schedule[min(attempt, len(backoff_schedule) - 1)]), 180.0)
+            else:
+                wait_time = float(3 ** attempt)
+            logger.warning(f"LLM Error: {e}. Retrying in {wait_time:.1f}s...")
+            if retry_cb:
+                await retry_cb(attempt + 1, max_attempts, wait_time, e)
+            if await _sleep_cancellable(wait_time, cancel_event):
+                raise LLMRequestCancelled("Cancelled while waiting to retry LLM.")

@@ -97,7 +97,9 @@ def test_dashboard_routes_csrf_upgrade_job_and_bundle_security(isolated_env):
                     await asyncio.sleep(0.02)
 
             assert job["status"] == "completed"
-            assert job["result"]["upgraded"] == 1
+            assert job["upgraded_count"] == 1
+            assert job["spent_usd"] == pytest.approx(0.0338)
+            assert any("OK fireflies:ec1:" in line for line in job["logs"])
 
             r_det = await client.get("/api/entry", params={"id": "fireflies:ec1"})
             det = await r_det.json()
@@ -111,7 +113,7 @@ def test_dashboard_routes_csrf_upgrade_job_and_bundle_security(isolated_env):
     asyncio.run(_run())
 
 
-def test_dashboard_surfaces_job_error_and_api_probe_diagnosis(isolated_env):
+def test_dashboard_surfaces_job_error_failed_ids_and_api_probe_diagnosis(isolated_env):
     ff_fmt = Path(config.FIREFLIES_FMT_DIR)
     ff_fmt.mkdir(parents=True, exist_ok=True)
     ec_src = ff_fmt / "2026-11-28_EC.txt"
@@ -155,6 +157,7 @@ def test_dashboard_surfaces_job_error_and_api_probe_diagnosis(isolated_env):
                     await asyncio.sleep(0.02)
 
             assert job["status"] == "failed"
+            assert job["failed_ids"] == ["fireflies:ec1"]
             assert "limit: 0 on free tier" in job["error"]
             assert any("FAILED fireflies:ec1" in line for line in job["logs"])
 

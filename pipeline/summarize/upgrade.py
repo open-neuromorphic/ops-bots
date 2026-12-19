@@ -1,4 +1,5 @@
 import asyncio
+from collections import deque
 import difflib
 import logging
 from pathlib import Path
@@ -14,7 +15,7 @@ from pipeline.summarize.transcript import (
     summarize_single_entry,
     summary_history_dir,
 )
-from services.llm import GeminiAPIError
+from services.llm import GeminiAPIError, LLMRequestCancelled, _sleep_cancellable
 from services.llm_usage import (
     MODEL_PRICING_PER_1M,
     estimate_cost_usd,
@@ -27,6 +28,14 @@ logger = logging.getLogger(__name__)
 
 SUMMARIZABLE_TYPES = ("ec_transcript", "meeting_transcript", "discord_history")
 SMALL_BYPASS_BYTES = 5000
+
+FLEX_MAX_ATTEMPTS = 4
+FLEX_BACKOFF_SCHEDULE: tuple[float, ...] = (20.0, 45.0, 90.0)
+FLEX_MAX_PASSES = 2
+FLEX_REQUEUE_COOLDOWN_SECONDS = 45.0
+STANDARD_MAX_ATTEMPTS = 3
+STANDARD_BACKOFF_SCHEDULE: tuple[float, ...] = (5.0, 12.0)
+CONSECUTIVE_OUTAGE_ABORT_LIMIT = 3
 
 UPGRADE_MODEL_CATALOG: list[dict[str, Any]] = [
     {"id": "gemini-4-neon", "label": "Gemini 4 Neon (Best Analytical)", "thinking_levels": ["low", "medium", "high", "xhigh"]},
@@ -67,6 +76,20 @@ def _estimate_guide_tokens() -> int:
     except OSError:
         pass
     return 2500
+
+
+def _is_hard_gemini_error(e: GeminiAPIError) -> bool:
+    if e.status in (400, 401, 403) or e.is_daily_quota:
+        return True
+    if e.status == 429 and "limit: 0" in (e.message or "").lower():
+        return True
+    return False
+
+
+def _short_error_reason(e: Exception) -> str:
+    if isinstance(e, GeminiAPIError):
+        return f"HTTP {e.status}"
+    return type(e).__name__
 
 
 def resolve_target_profile(entry: LibraryEntry) -> dict[str, str] | None:
@@ -360,7 +383,9 @@ async def upgrade_entries(
     dry_run: bool = False,
     bypass_small: bool = True,
     progress_cb: Callable[[int, int, str, str], Awaitable[None]] | None = None,
+    event_cb: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     cancel_event: asyncio.Event | None = None,
+    flex_requeue_cooldown: float = FLEX_REQUEUE_COOLDOWN_SECONDS,
 ) -> dict[str, Any]:
     usage_before = await asyncio.to_thread(summarize_monthly_usage)
     monthly_remaining = float(usage_before["upgrade_budget_remaining_usd"])
@@ -370,25 +395,38 @@ async def upgrade_entries(
     if not dry_run:
         ec_guide_text, non_ec_guide_text, ec_threads_block = await load_summary_guides()
 
+    async def _emit(evt: dict[str, Any]) -> None:
+        if event_cb:
+            await event_cb(evt)
+
     results: list[dict[str, Any]] = []
     spent_usd = 0.0
     estimated_total = 0.0
     stopped_reason: str | None = None
     total = len(entry_ids)
+    finished_count = 0
+    consecutive_outage_failures = 0
 
-    for idx, eid in enumerate(entry_ids, start=1):
+    work_queue: deque[tuple[str, int]] = deque((eid, 1) for eid in entry_ids)
+
+    while work_queue:
         if cancel_event and cancel_event.is_set():
             stopped_reason = "cancelled"
             break
 
+        eid, pass_num = work_queue.popleft()
         entry = lib.get(eid)
         if not entry or not entry.source_path or not Path(entry.source_path).exists():
+            finished_count += 1
             results.append({"entry_id": eid, "status": "skipped", "reason": "missing_source"})
+            await _emit({"type": "skipped", "entry_id": eid, "reason": "missing_source", "completed": finished_count, "total": total})
             continue
 
         size_bytes = Path(entry.source_path).stat().st_size
         if bypass_small and size_bytes < SMALL_BYPASS_BYTES:
+            finished_count += 1
             results.append({"entry_id": eid, "status": "skipped", "reason": "below_5kb_threshold"})
+            await _emit({"type": "skipped", "entry_id": eid, "reason": "below_5kb_threshold", "completed": finished_count, "total": total})
             continue
 
         target = resolve_target_profile(entry) or {
@@ -399,6 +437,7 @@ async def upgrade_entries(
         chosen_model = model_override or target["model"]
         chosen_thinking = thinking_level or target["thinking_level"]
         chosen_tier = service_tier or target["service_tier"]
+        is_flex = chosen_tier == "flex"
 
         est = estimate_entry_upgrade(size_bytes, chosen_model, chosen_thinking, chosen_tier, guide_tokens)
         est_cost = est["est_cost_usd"]
@@ -406,9 +445,12 @@ async def upgrade_entries(
         if (spent_usd + est_cost) > effective_cap + 1e-6:
             stopped_reason = f"budget_cap_reached (remaining ${max(0.0, effective_cap - spent_usd):.4f} < est ${est_cost:.4f})"
             results.append({"entry_id": eid, "status": "skipped", "reason": stopped_reason, "est_cost_usd": est_cost})
+            await _emit({"type": "skipped", "entry_id": eid, "reason": stopped_reason, "completed": finished_count, "total": total})
             break
 
-        estimated_total += est_cost
+        if pass_num == 1:
+            estimated_total += est_cost
+
         if dry_run:
             results.append({
                 "entry_id": eid,
@@ -421,8 +463,35 @@ async def upgrade_entries(
             })
             continue
 
+        profile_desc = f"{chosen_model} ({chosen_thinking}, {chosen_tier})" + (f" [pass {pass_num}]" if pass_num > 1 else "")
+        display_idx = min(total, finished_count + 1)
         if progress_cb:
-            await progress_cb(idx, total, entry.title, f"{chosen_model} ({chosen_thinking}, {chosen_tier})")
+            await progress_cb(display_idx, total, entry.title, profile_desc)
+        await _emit({
+            "type": "start",
+            "entry_id": eid,
+            "title": entry.title,
+            "profile": profile_desc,
+            "pass_num": pass_num,
+            "index": display_idx,
+            "completed": finished_count,
+            "total": total,
+            "queued": len(work_queue),
+        })
+
+        async def _on_retry(attempt: int, max_att: int, wait_s: float, err: Exception) -> None:
+            await _emit({
+                "type": "retry",
+                "entry_id": eid,
+                "title": entry.title,
+                "attempt": attempt,
+                "max_attempts": max_att,
+                "wait_seconds": round(wait_s, 1),
+                "reason": _short_error_reason(err),
+                "service_tier": chosen_tier,
+                "completed": finished_count,
+                "total": total,
+            })
 
         try:
             _, meta = await summarize_single_entry(
@@ -438,25 +507,111 @@ async def upgrade_entries(
                 non_ec_guide_text=non_ec_guide_text,
                 ec_threads_block=ec_threads_block,
                 guides_loaded=True,
+                max_attempts=FLEX_MAX_ATTEMPTS if is_flex else STANDARD_MAX_ATTEMPTS,
+                backoff_schedule=FLEX_BACKOFF_SCHEDULE if is_flex else STANDARD_BACKOFF_SCHEDULE,
+                retry_cb=_on_retry,
+                cancel_event=cancel_event,
             )
             spent_usd += float(meta["cost_usd"])
-            results.append({
+            finished_count += 1
+            consecutive_outage_failures = 0
+            item_res = {"entry_id": eid, "title": entry.title, "status": "upgraded", **meta}
+            results.append(item_res)
+            await _emit({
+                "type": "upgraded",
                 "entry_id": eid,
                 "title": entry.title,
-                "status": "upgraded",
-                **meta,
+                "completed": finished_count,
+                "total": total,
+                "spent_usd": round(spent_usd, 4),
+                "meta": meta,
             })
+        except LLMRequestCancelled:
+            stopped_reason = "cancelled"
+            break
         except GeminiAPIError as e:
+            is_hard = _is_hard_gemini_error(e)
+            is_transient_flex = is_flex and not is_hard and e.status in (429, 500, 502, 503, 504)
+            if is_transient_flex and pass_num < FLEX_MAX_PASSES:
+                work_queue.append((eid, pass_num + 1))
+                await _emit({
+                    "type": "requeue",
+                    "entry_id": eid,
+                    "title": entry.title,
+                    "next_pass": pass_num + 1,
+                    "max_passes": FLEX_MAX_PASSES,
+                    "cooldown_seconds": round(flex_requeue_cooldown, 1),
+                    "reason": _short_error_reason(e),
+                    "queued": len(work_queue),
+                    "completed": finished_count,
+                    "total": total,
+                })
+                if await _sleep_cancellable(flex_requeue_cooldown, cancel_event):
+                    stopped_reason = "cancelled"
+                    break
+                continue
+
             err_detail = str(e)
-            if e.status == 503 and chosen_tier == "flex":
-                err_detail += " — Flex capacity temporarily unavailable; retry off-peak or switch Tier to 'standard'."
-            stopped_reason = f"gemini_api_error: {err_detail}"
-            results.append({"entry_id": eid, "status": "failed", "error": err_detail})
-            if e.status in (401, 403, 429) or (e.status == 503 and chosen_tier == "flex"):
+            if is_flex and e.status == 503:
+                err_detail += " — Flex remained congested after retries & requeue; retry later or switch Tier to 'standard'."
+            finished_count += 1
+            results.append({"entry_id": eid, "title": entry.title, "status": "failed", "error": err_detail})
+            await _emit({
+                "type": "failed",
+                "entry_id": eid,
+                "title": entry.title,
+                "error": err_detail,
+                "completed": finished_count,
+                "total": total,
+            })
+
+            if is_hard:
+                stopped_reason = f"gemini_api_error: {err_detail}"
+                break
+            consecutive_outage_failures += 1
+            if consecutive_outage_failures >= CONSECUTIVE_OUTAGE_ABORT_LIMIT:
+                stopped_reason = (
+                    f"sustained_outage: {consecutive_outage_failures} consecutive items failed ({_short_error_reason(e)}); "
+                    "try again later or switch Tier to 'standard'."
+                )
                 break
         except Exception as e:
             logger.exception(f"Failed upgrading {eid}: {e}")
-            results.append({"entry_id": eid, "status": "failed", "error": str(e)})
+            is_timeout = isinstance(e, asyncio.TimeoutError)
+            if is_flex and is_timeout and pass_num < FLEX_MAX_PASSES:
+                work_queue.append((eid, pass_num + 1))
+                await _emit({
+                    "type": "requeue",
+                    "entry_id": eid,
+                    "title": entry.title,
+                    "next_pass": pass_num + 1,
+                    "max_passes": FLEX_MAX_PASSES,
+                    "cooldown_seconds": round(flex_requeue_cooldown, 1),
+                    "reason": "Timeout",
+                    "queued": len(work_queue),
+                    "completed": finished_count,
+                    "total": total,
+                })
+                if await _sleep_cancellable(flex_requeue_cooldown, cancel_event):
+                    stopped_reason = "cancelled"
+                    break
+                continue
+
+            finished_count += 1
+            results.append({"entry_id": eid, "title": entry.title, "status": "failed", "error": str(e)})
+            await _emit({
+                "type": "failed",
+                "entry_id": eid,
+                "title": entry.title,
+                "error": str(e),
+                "completed": finished_count,
+                "total": total,
+            })
+            if is_timeout:
+                consecutive_outage_failures += 1
+                if consecutive_outage_failures >= CONSECUTIVE_OUTAGE_ABORT_LIMIT:
+                    stopped_reason = f"sustained_outage: {consecutive_outage_failures} consecutive timeouts."
+                    break
 
     return {
         "dry_run": dry_run,
@@ -465,6 +620,7 @@ async def upgrade_entries(
         "planned": sum(1 for r in results if r["status"] == "planned"),
         "skipped": sum(1 for r in results if r["status"] == "skipped"),
         "failed": sum(1 for r in results if r["status"] == "failed"),
+        "failed_ids": [r["entry_id"] for r in results if r["status"] == "failed"],
         "spent_usd": round(spent_usd, 4),
         "estimated_total_usd": round(estimated_total, 4),
         "stopped_reason": stopped_reason,

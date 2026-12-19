@@ -95,15 +95,15 @@
   },
   "llm_upgrades": {
     "monthly_budget_usd": 6.0,
-    "default_service_tier": "flex",
+    "default_service_tier": "standard",
     "skip_categories": ["event-coordination", "social-media"],
     "policy": {
-      "ec_transcript": {"model": "gemini-4-neon", "thinking_level": "medium", "service_tier": "flex"},
-      "ec": {"model": "gemini-4-neon", "thinking_level": "medium", "service_tier": "flex"},
-      "onr-meeting": {"model": "gemini-4-neon", "thinking_level": "medium", "service_tier": "flex"},
-      "onr_dev": {"model": "gemini-4-hydrogen", "thinking_level": "medium", "service_tier": "flex"},
-      "volunteer": {"model": "gemini-4-hydrogen", "thinking_level": "medium", "service_tier": "flex"},
-      "public": {"model": "gemini-4-hydrogen", "thinking_level": "low", "service_tier": "flex"}
+      "ec_transcript": {"model": "gemini-4-neon", "thinking_level": "medium", "service_tier": "standard"},
+      "ec": {"model": "gemini-4-neon", "thinking_level": "medium", "service_tier": "standard"},
+      "onr-meeting": {"model": "gemini-4-neon", "thinking_level": "medium", "service_tier": "standard"},
+      "onr_dev": {"model": "gemini-4-hydrogen", "thinking_level": "medium", "service_tier": "standard"},
+      "volunteer": {"model": "gemini-4-hydrogen", "thinking_level": "medium", "service_tier": "standard"},
+      "public": {"model": "gemini-4-hydrogen", "thinking_level": "low", "service_tier": "standard"}
     }
   },
   "dashboard": {

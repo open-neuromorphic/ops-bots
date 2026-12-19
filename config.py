@@ -212,15 +212,15 @@ SOCIAL_VIDEO_TRANSITION: str = str(get_conf("social_publishing.video_transition"
 SOCIAL_VIDEO_XFADE_SECONDS: float = float(get_conf("social_publishing.video_xfade_seconds", 0.50))
 
 DEFAULT_LLM_UPGRADE_POLICY: dict[str, dict[str, str]] = {
-    "ec_transcript": {"model": "gemini-4-neon", "thinking_level": "medium", "service_tier": "flex"},
-    "ec": {"model": "gemini-4-neon", "thinking_level": "medium", "service_tier": "flex"},
-    "onr-meeting": {"model": "gemini-4-neon", "thinking_level": "medium", "service_tier": "flex"},
-    "onr_dev": {"model": "gemini-4-hydrogen", "thinking_level": "medium", "service_tier": "flex"},
-    "volunteer": {"model": "gemini-4-hydrogen", "thinking_level": "medium", "service_tier": "flex"},
-    "public": {"model": "gemini-4-hydrogen", "thinking_level": "low", "service_tier": "flex"},
+    "ec_transcript": {"model": "gemini-4-neon", "thinking_level": "medium", "service_tier": "standard"},
+    "ec": {"model": "gemini-4-neon", "thinking_level": "medium", "service_tier": "standard"},
+    "onr-meeting": {"model": "gemini-4-neon", "thinking_level": "medium", "service_tier": "standard"},
+    "onr_dev": {"model": "gemini-4-hydrogen", "thinking_level": "medium", "service_tier": "standard"},
+    "volunteer": {"model": "gemini-4-hydrogen", "thinking_level": "medium", "service_tier": "standard"},
+    "public": {"model": "gemini-4-hydrogen", "thinking_level": "low", "service_tier": "standard"},
 }
 LLM_UPGRADE_MONTHLY_BUDGET_USD: float = float(get_conf("llm_upgrades.monthly_budget_usd", 6.0))
-LLM_UPGRADE_DEFAULT_SERVICE_TIER: str = str(get_conf("llm_upgrades.default_service_tier", "flex"))
+LLM_UPGRADE_DEFAULT_SERVICE_TIER: str = str(get_conf("llm_upgrades.default_service_tier", "standard"))
 LLM_UPGRADE_POLICY: dict[str, dict[str, str]] = get_conf("llm_upgrades.policy", DEFAULT_LLM_UPGRADE_POLICY)
 LLM_UPGRADE_SKIP_CATEGORIES: list[str] = list(
     get_conf("llm_upgrades.skip_categories", ["event-coordination", "social-media"])

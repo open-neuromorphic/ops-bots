@@ -5,7 +5,7 @@ import re
 import shutil
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Sequence
 from pydantic import BaseModel, Field
 
 import config
@@ -215,6 +215,10 @@ async def summarize_single_entry(
     non_ec_guide_text: str | None = None,
     ec_threads_block: str | None = None,
     guides_loaded: bool = False,
+    max_attempts: int | None = None,
+    backoff_schedule: Sequence[float] | None = None,
+    retry_cb: Callable[[int, int, float, Exception], Awaitable[None]] | None = None,
+    cancel_event: asyncio.Event | None = None,
 ) -> tuple[Path, dict[str, Any]]:
     source_p = Path(entry.source_path)
     if not source_p.exists():
@@ -275,7 +279,17 @@ async def summarize_single_entry(
             entry_id=entry.id,
         )
 
-        response = await route_with_retry(req)
+        retry_kwargs: dict[str, Any] = {}
+        if max_attempts is not None:
+            retry_kwargs["max_attempts"] = max_attempts
+        if backoff_schedule is not None:
+            retry_kwargs["backoff_schedule"] = backoff_schedule
+        if retry_cb is not None:
+            retry_kwargs["retry_cb"] = retry_cb
+        if cancel_event is not None:
+            retry_kwargs["cancel_event"] = cancel_event
+
+        response = await route_with_retry(req, **retry_kwargs) if retry_kwargs else await route_with_retry(req)
         used_llm = True
         prompt_ver = SUMMARY_PROMPT_VERSION
         model_used = response.model_used

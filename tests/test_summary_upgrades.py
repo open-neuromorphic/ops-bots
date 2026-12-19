@@ -145,40 +145,69 @@ def test_v2_prompt_injects_threads_only_for_ec_and_specializes_by_session(isolat
     assert lib.get("fireflies:ec").summary_prompt_version == SUMMARY_PROMPT_VERSION
 
 
-def test_upgrade_archives_history_diff_budget_and_flex_503_fast_fail(isolated_env, monkeypatch):
+def test_upgrade_archives_history_diff_budget_and_flex_requeue_recovery(isolated_env, monkeypatch):
     ff_fmt = Path(config.FIREFLIES_FMT_DIR)
     sums_dir = Path(config.SUMMARIES_DIR)
     ff_fmt.mkdir(parents=True, exist_ok=True)
     sums_dir.mkdir(parents=True, exist_ok=True)
 
-    ec_src = ff_fmt / "2026-11-28_EC.txt"
-    ec_src.write_text("Executive committee discussion details. " * 250, encoding="utf-8")
+    ec1_src = ff_fmt / "2026-11-28_EC.txt"
+    ec2_src = ff_fmt / "2026-11-21_EC.txt"
+    ec1_src.write_text("Executive committee discussion details. " * 250, encoding="utf-8")
+    ec2_src.write_text("Executive committee earlier discussion. " * 250, encoding="utf-8")
     old_sum = sums_dir / "summary_fireflies_ec1.md"
     old_sum.write_text("---\nmodel_used: gemini (gemini-3.8-flash, thinking=high)\n---\n\n- Old flash summary", encoding="utf-8")
 
     lib = ContextLibrary()
     lib.add_or_update(
         "fireflies:ec1", title="EC Nov 28", date="2026-11-28", source_type="ec_transcript",
-        category_tag="ec-meeting", source_path=str(ec_src), content_hash="h1",
+        category_tag="ec-meeting", source_path=str(ec1_src), content_hash="h1",
         summary_path=str(old_sum), summary_source_hash="h1",
         summary_model="gemini (gemini-3.8-flash, thinking=high)", audience_tier="ec",
     )
-
-    fake_resp = LLMResponse(
-        content=json.dumps({"markdown_summary": "## Decisions & Rationale\n- Rich v2 Neon synthesis"}),
-        model_used="gemini (gemini-4-neon, thinking=medium)",
-        model_id="gemini-4-neon",
-        thinking_level="medium",
-        service_tier="standard",
-        input_tokens=12_000,
-        output_tokens=3_000,
-        estimated_cost_usd=0.081,
+    lib.add_or_update(
+        "fireflies:ec2", title="EC Nov 21", date="2026-11-21", source_type="ec_transcript",
+        category_tag="ec-meeting", source_path=str(ec2_src), audience_tier="ec",
     )
-    with patch("pipeline.summarize.transcript.route_with_retry", AsyncMock(return_value=fake_resp)):
-        res = asyncio.run(upgrade_entries(lib, ["fireflies:ec1"], service_tier="standard"))
 
-    assert res["upgraded"] == 1
-    assert lib.get("fireflies:ec1").summary_prompt_version == SUMMARY_PROMPT_VERSION
+    attempts = {"fireflies:ec1": 0, "fireflies:ec2": 0}
+    events = []
+
+    async def on_evt(evt):
+        events.append(evt)
+
+    async def flaky_flex_route(req, **kwargs):
+        attempts[req.entry_id] += 1
+        if req.entry_id == "fireflies:ec1" and attempts[req.entry_id] == 1:
+            raise GeminiAPIError(503, "gemini-4-neon", "High demand")
+        return LLMResponse(
+            content=json.dumps({"markdown_summary": f"## Decisions & Rationale\n- Rich v2 Neon synthesis for {req.entry_id}"}),
+            model_used="gemini (gemini-4-neon, thinking=medium, tier=flex)",
+            model_id="gemini-4-neon",
+            thinking_level="medium",
+            service_tier="flex",
+            input_tokens=12_000,
+            output_tokens=3_000,
+            estimated_cost_usd=0.0405,
+        )
+
+    with patch("pipeline.summarize.transcript.route_with_retry", side_effect=flaky_flex_route):
+        res = asyncio.run(
+            upgrade_entries(
+                lib,
+                ["fireflies:ec1", "fireflies:ec2"],
+                service_tier="flex",
+                event_cb=on_evt,
+                flex_requeue_cooldown=0.0,
+            )
+        )
+
+    assert res["upgraded"] == 2
+    assert res["failed"] == 0
+    assert attempts == {"fireflies:ec1": 2, "fireflies:ec2": 1}
+    assert any(e["type"] == "requeue" and e["entry_id"] == "fireflies:ec1" for e in events)
+    assert [e["entry_id"] for e in events if e["type"] == "upgraded"] == ["fireflies:ec2", "fireflies:ec1"]
+
     detail = get_entry_detail(lib, "fireflies:ec1")
     assert detail["summary_prompt_version"] == SUMMARY_PROMPT_VERSION
     assert detail["history"][0]["prompt_version"] == "v1"
@@ -186,12 +215,6 @@ def test_upgrade_archives_history_diff_budget_and_flex_503_fast_fail(isolated_en
 
     with pytest.raises(ValueError, match="Invalid compare_file"):
         get_entry_detail(lib, "fireflies:ec1", compare_file="../escape.md")
-
-    flex_503 = GeminiAPIError(503, "gemini-4-neon", "High demand")
-    with patch("pipeline.summarize.transcript.route_with_retry", AsyncMock(side_effect=flex_503)):
-        r_503 = asyncio.run(upgrade_entries(lib, ["fireflies:ec1", "fireflies:ec1"], service_tier="flex"))
-    assert r_503["failed"] == 1
-    assert "switch Tier to 'standard'" in r_503["stopped_reason"]
 
     monkeypatch.setattr(config, "LLM_UPGRADE_MONTHLY_BUDGET_USD", 0.001)
     capped = asyncio.run(upgrade_entries(lib, ["fireflies:ec1"], model_override="gemini-4-carbon", thinking_level="high"))

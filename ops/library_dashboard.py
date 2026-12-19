@@ -43,6 +43,10 @@ def _bad_request(msg: str) -> web.HTTPBadRequest:
     return web.HTTPBadRequest(content_type="application/json", text=json.dumps({"error": msg}))
 
 
+def _now_hms() -> str:
+    return datetime.now(timezone.utc).strftime("%H:%M:%S")
+
+
 def _list_host_bundles() -> list[dict[str, Any]]:
     bundles_dir = Path(config.ARTIFACTS_DIR) / "bundles"
     if not bundles_dir.exists():
@@ -119,7 +123,7 @@ def _diagnose_probes(probes: list[dict[str, Any]]) -> str:
     if n_flex and n_flex["ok"]:
         return "Paid Tier + Flex confirmed: gemini-4-neon (flex, 50% off) is working cleanly."
     if n_std and n_std["ok"] and n_flex and not n_flex["ok"]:
-        return "gemini-4-neon works on Standard tier, but Flex failed — switch Tier to 'standard' or inspect the Flex error below."
+        return "Paid Tier confirmed: gemini-4-neon (standard) works cleanly, while Flex is currently busy — use 'standard' for fast upgrades or 'flex' with patient auto-retry/requeue."
     if h_std and h_std["ok"] and n_std and not n_std["ok"]:
         if n_std.get("http_status") in (403, 429):
             return (
@@ -147,6 +151,11 @@ class UpgradeJobManager:
     def is_running(self) -> bool:
         return self._task is not None and not self._task.done()
 
+    def _append_log(self, msg: str) -> None:
+        self.state["logs"].append(f"[{_now_hms()}] {msg}")
+        self.state["logs"] = self.state["logs"][-100:]
+        self.state["last_event_at"] = datetime.now(timezone.utc).isoformat()
+
     async def start(
         self,
         entry_ids: list[str],
@@ -167,10 +176,24 @@ class UpgradeJobManager:
                 "status": "running",
                 "started_at": datetime.now(timezone.utc).isoformat(),
                 "finished_at": None,
+                "last_event_at": datetime.now(timezone.utc).isoformat(),
                 "current_index": 0,
+                "completed_count": 0,
+                "upgraded_count": 0,
+                "skipped_count": 0,
+                "failed_count": 0,
+                "failed_ids": [],
+                "spent_usd": 0.0,
                 "total": len(entry_ids),
                 "current_title": "",
                 "current_profile": "",
+                "phase_note": "Starting upgrade batch...",
+                "run_options": {
+                    "model_override": model_override,
+                    "thinking_level": thinking_level,
+                    "service_tier": service_tier,
+                    "max_budget_usd": max_budget_usd,
+                },
                 "logs": [],
                 "result": None,
                 "error": None,
@@ -190,7 +213,8 @@ class UpgradeJobManager:
     async def cancel(self) -> dict[str, Any]:
         if self._cancel_event and self.is_running():
             self._cancel_event.set()
-            self.state["logs"].append("Cancellation requested; stopping after current item...")
+            self.state["phase_note"] = "Cancellation requested — stopping immediately..."
+            self._append_log("Cancellation requested by user.")
         return self.snapshot()
 
     async def _run_job(
@@ -203,13 +227,52 @@ class UpgradeJobManager:
         max_budget_usd: float | None,
         bypass_small: bool,
     ) -> None:
-        async def _progress(idx: int, total: int, title: str, profile: str) -> None:
-            self.state["current_index"] = idx
-            self.state["total"] = total
-            self.state["current_title"] = title
-            self.state["current_profile"] = profile
-            self.state["logs"].append(f"[{idx}/{total}] Upgrading '{title}' via {profile}")
-            self.state["logs"] = self.state["logs"][-60:]
+        async def _on_event(evt: dict[str, Any]) -> None:
+            etype = evt.get("type")
+            if "completed" in evt:
+                self.state["completed_count"] = evt["completed"]
+            if etype == "start":
+                self.state["current_index"] = evt["index"]
+                self.state["current_title"] = evt["title"]
+                self.state["current_profile"] = evt["profile"]
+                self.state["phase_note"] = f"Generating summary via {evt['profile']}..."
+                self._append_log(f"[{evt['index']}/{evt['total']}] Upgrading '{evt['title']}' via {evt['profile']}")
+            elif etype == "retry":
+                tier_lbl = "Flex capacity" if evt.get("service_tier") == "flex" else "Gemini"
+                note = (
+                    f"{tier_lbl} busy ({evt['reason']}) — waiting {evt['wait_seconds']:.0f}s "
+                    f"before retry {evt['attempt'] + 1}/{evt['max_attempts']} for '{evt['title']}'..."
+                )
+                self.state["phase_note"] = note
+                self._append_log(f"RETRY {evt['entry_id']}: {note}")
+            elif etype == "requeue":
+                note = (
+                    f"Deferred '{evt['title']}' ({evt['reason']}) to pass {evt['next_pass']}/{evt['max_passes']} "
+                    f"— cooling down {evt['cooldown_seconds']:.0f}s before continuing..."
+                )
+                self.state["phase_note"] = note
+                self._append_log(f"REQUEUE {evt['entry_id']}: {note}")
+            elif etype == "upgraded":
+                meta = evt.get("meta") or {}
+                self.state["upgraded_count"] += 1
+                self.state["spent_usd"] = evt.get("spent_usd", self.state["spent_usd"])
+                self.state["phase_note"] = f"Finished '{evt['title']}' (${meta.get('cost_usd', 0):.4f})"
+                self._append_log(
+                    f"OK {evt['entry_id']}: {meta.get('model_used')} "
+                    f"(in={meta.get('input_tokens', 0)}, out={meta.get('output_tokens', 0)}, ${meta.get('cost_usd', 0):.4f})"
+                )
+            elif etype == "skipped":
+                self.state["skipped_count"] += 1
+                self._append_log(f"SKIPPED {evt['entry_id']}: {evt.get('reason')}")
+            elif etype == "failed":
+                self.state["failed_count"] += 1
+                if evt["entry_id"] not in self.state["failed_ids"]:
+                    self.state["failed_ids"].append(evt["entry_id"])
+                err_msg = evt.get("error") or "Unknown error"
+                if not self.state["error"]:
+                    self.state["error"] = err_msg
+                self.state["phase_note"] = f"Failed '{evt['title']}'"
+                self._append_log(f"FAILED {evt['entry_id']}: {err_msg}")
 
         try:
             lib = ContextLibrary()
@@ -222,47 +285,43 @@ class UpgradeJobManager:
                 max_budget_usd=max_budget_usd,
                 dry_run=False,
                 bypass_small=bypass_small,
-                progress_cb=_progress,
+                event_cb=_on_event,
                 cancel_event=self._cancel_event,
             )
             self.state["result"] = res
-            for item in res.get("results", []):
-                st = item.get("status")
-                eid = item.get("entry_id")
-                if st == "failed":
-                    err_msg = item.get("error") or "Unknown error"
-                    self.state["logs"].append(f"FAILED {eid}: {err_msg}")
-                    if not self.state["error"]:
-                        self.state["error"] = err_msg
-                elif st == "skipped":
-                    self.state["logs"].append(f"SKIPPED {eid}: {item.get('reason')}")
-                elif st == "upgraded":
-                    self.state["logs"].append(
-                        f"OK {eid}: {item.get('model_used')} (in={item.get('input_tokens')}, out={item.get('output_tokens')}, ${item.get('cost_usd', 0):.4f})"
-                    )
+            self.state["upgraded_count"] = res["upgraded"]
+            self.state["skipped_count"] = res["skipped"]
+            self.state["failed_count"] = res["failed"]
+            self.state["failed_ids"] = res.get("failed_ids", self.state["failed_ids"])
+            self.state["spent_usd"] = res["spent_usd"]
+
             if res.get("stopped_reason"):
-                self.state["logs"].append(f"Stopped: {res['stopped_reason']}")
+                self._append_log(f"Stopped: {res['stopped_reason']}")
                 if not self.state["error"] and res.get("failed", 0) > 0:
                     self.state["error"] = res["stopped_reason"]
 
             if res.get("stopped_reason") == "cancelled":
                 self.state["status"] = "cancelled"
+                self.state["phase_note"] = "Cancelled by user."
             elif res.get("failed", 0) > 0 and res.get("upgraded", 0) == 0:
                 self.state["status"] = "failed"
+                self.state["phase_note"] = "Job failed."
             elif res.get("failed", 0) > 0:
                 self.state["status"] = "partial"
+                self.state["phase_note"] = f"Completed with {res['failed']} failure(s)."
             else:
                 self.state["status"] = "completed"
+                self.state["phase_note"] = "All items completed."
 
-            self.state["logs"].append(
+            self._append_log(
                 f"Done: {res['upgraded']} upgraded, {res['skipped']} skipped, {res['failed']} failed (${res['spent_usd']:.4f})."
             )
-            self.state["logs"] = self.state["logs"][-60:]
         except Exception as e:
             logger.exception(f"Upgrade job crashed: {e}")
             self.state["status"] = "failed"
             self.state["error"] = str(e)
-            self.state["logs"].append(f"Error: {e}")
+            self.state["phase_note"] = "Job crashed."
+            self._append_log(f"Error: {e}")
         finally:
             self.state["finished_at"] = datetime.now(timezone.utc).isoformat()
 
