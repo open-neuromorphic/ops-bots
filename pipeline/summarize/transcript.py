@@ -1,15 +1,19 @@
 import asyncio
 import json
-from pathlib import Path
-from datetime import datetime, timedelta, timezone
 import logging
-from typing import Awaitable, Callable
+import re
+import shutil
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Awaitable, Callable
 from pydantic import BaseModel, Field
+
 import config
-from models.meta import atomic_write_text, load_entity_glossary, EntityEntry
-from services.llm import route_with_retry, LLMRequest, TaskType
-from services.cache import is_summary_stale, hash_of
 from context_engine.library_index import ContextLibrary
+from models.meta import EntityEntry, atomic_write_text, load_entity_glossary
+from services.cache import hash_of, is_summary_stale
+from services.llm import LLMRequest, TaskType, route_with_retry
+from services.llm_usage import parse_model_info
 from utils.template import render_template
 
 logger = logging.getLogger(__name__)
@@ -19,6 +23,38 @@ class TranscriptSummaryResponse(BaseModel):
     markdown_summary: str = Field(
         description="The factual, objective Markdown summary containing decisions, blockers, friction points/events, and thread deltas."
     )
+
+
+def safe_entry_slug(entry_id: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_.-]+", "_", entry_id.replace(":", "_")).strip("._") or "entry"
+
+
+def summary_history_dir(entry_id: str) -> Path:
+    return Path(config.SUMMARIES_DIR) / "history" / safe_entry_slug(entry_id)
+
+
+def _archive_existing_summary(entry_id: str, existing_path: Path, prev_model: str | None) -> Path | None:
+    if not existing_path.exists():
+        return None
+    hist_dir = summary_history_dir(entry_id)
+    hist_dir.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    model_id, thinking, _ = parse_model_info(prev_model)
+    tag = re.sub(r"[^A-Za-z0-9_.-]+", "-", f"{model_id}_{thinking}" if thinking else model_id).strip("-") or "prev"
+    dest = hist_dir / f"{ts}_{tag}.md"
+    counter = 1
+    while dest.exists():
+        dest = hist_dir / f"{ts}_{tag}_{counter}.md"
+        counter += 1
+    shutil.copy2(existing_path, dest)
+    return dest
+
+
+def _count_history_files(entry_id: str) -> int:
+    hist_dir = summary_history_dir(entry_id)
+    if not hist_dir.exists():
+        return 0
+    return sum(1 for p in hist_dir.glob("*.md") if p.is_file())
 
 
 def _build_sanitized_glossary_guide() -> str | None:
@@ -139,6 +175,175 @@ def count_stale_summaries(
     return len(stale), llm_needed
 
 
+async def load_summary_guides() -> tuple[str | None, str | None]:
+    guide_path = Path(config.META_DIR) / "guide_context.md"
+    ec_guide_text = (
+        (await asyncio.to_thread(guide_path.read_text, encoding="utf-8")).strip()
+        if guide_path.exists()
+        else None
+    )
+    non_ec_guide_text = await asyncio.to_thread(_build_sanitized_glossary_guide)
+    return ec_guide_text, non_ec_guide_text
+
+
+async def summarize_single_entry(
+    lib: ContextLibrary,
+    entry,
+    *,
+    model_override: str | None = None,
+    thinking_level: str | None = None,
+    service_tier: str = "standard",
+    usage_tag: str = "transcript_summary",
+    archive_previous: bool = True,
+    bypass_small: bool = True,
+    ec_guide_text: str | None = None,
+    non_ec_guide_text: str | None = None,
+    guides_loaded: bool = False,
+) -> tuple[Path, dict[str, Any]]:
+    source_p = Path(entry.source_path)
+    if not source_p.exists():
+        raise FileNotFoundError(f"Source file missing for {entry.id}: {source_p}")
+
+    if not guides_loaded:
+        ec_guide_text, non_ec_guide_text = await load_summary_guides()
+
+    summaries_dir = Path(config.SUMMARIES_DIR)
+    summaries_dir.mkdir(parents=True, exist_ok=True)
+
+    source_text = await asyncio.to_thread(source_p.read_text, encoding="utf-8")
+    source_bytes = len(source_text.encode("utf-8"))
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    used_llm = False
+    in_tok: int | None = None
+    out_tok: int | None = None
+    cost_usd: float | None = None
+
+    if bypass_small and source_bytes < 5000:
+        logger.info(f"  -> Bypassing LLM (Size: {source_bytes} bytes). Using raw logs.")
+        model_used = "bypass (low-volume raw log)"
+        model_id, eff_thinking, eff_tier = "bypass", None, "bypass"
+        if "*No messages found for this period.*" in source_text:
+            response_content = "> **Note:** No activity recorded for this period."
+        else:
+            response_content = (
+                "> **Note:** Insufficient activity to warrant AI summarization "
+                "(volume below 5KB threshold). Direct logs included below.\n\n"
+                f"```text\n{source_text.strip()}\n```\n"
+            )
+    else:
+        is_discord = entry.source_type == "discord_history"
+        guide_for_entry = ec_guide_text if entry.audience_tier == "ec" else non_ec_guide_text
+        system_prompt = render_template(
+            "prompts/transcript_summary.j2",
+            is_discord=is_discord,
+            confidentiality_note=entry.confidentiality_note,
+            guide_text=guide_for_entry,
+        )
+
+        req = LLMRequest(
+            task_type=TaskType.STRONG.value,
+            prompt=f"Title: {entry.title}\nDate: {entry.date}\n\n{source_text}",
+            system=system_prompt,
+            response_schema=TranscriptSummaryResponse.model_json_schema(),
+            thinking_level=thinking_level,
+            model_override=model_override,
+            service_tier=service_tier,
+            usage_tag=usage_tag,
+            entry_id=entry.id,
+        )
+
+        response = await route_with_retry(req)
+        used_llm = True
+        model_used = response.model_used
+
+        raw_in = getattr(response, "input_tokens", None)
+        raw_out = getattr(response, "output_tokens", None)
+        raw_cost = getattr(response, "estimated_cost_usd", None)
+        in_tok = raw_in if isinstance(raw_in, int) else None
+        out_tok = raw_out if isinstance(raw_out, int) else None
+        cost_usd = float(raw_cost) if isinstance(raw_cost, (int, float)) else None
+
+        parsed_id, parsed_think, parsed_tier = parse_model_info(model_used)
+        raw_mid = getattr(response, "model_id", None)
+        raw_think = getattr(response, "thinking_level", None)
+        raw_tier = getattr(response, "service_tier", None)
+        model_id = raw_mid if isinstance(raw_mid, str) and raw_mid else parsed_id
+        eff_thinking = raw_think if isinstance(raw_think, str) and raw_think else parsed_think
+        eff_tier = raw_tier if isinstance(raw_tier, str) and raw_tier else parsed_tier
+
+        logger.info(f"  -> Completed via {model_used} (in={in_tok}, out={out_tok}, est=${cost_usd or 0:.4f})")
+        try:
+            response_content = TranscriptSummaryResponse.model_validate_json(response.content).markdown_summary
+        except Exception as e:
+            logger.error(f"Failed to parse TranscriptSummaryResponse JSON: {e}")
+            response_content = response.content
+
+    fm_lines = [
+        "---",
+        f"date_generated: {now_iso}",
+        f"model_used: {model_used}",
+        f"model_id: {model_id}",
+    ]
+    if eff_thinking:
+        fm_lines.append(f"thinking_level: {eff_thinking}")
+    fm_lines.extend([
+        f"service_tier: {eff_tier}",
+        f"source_id: {entry.id}",
+        f"source_date: {entry.date}",
+        f"audience_tier: {entry.audience_tier}",
+    ])
+    if in_tok is not None:
+        fm_lines.append(f"input_tokens: {in_tok}")
+    if out_tok is not None:
+        fm_lines.append(f"output_tokens: {out_tok}")
+    if cost_usd is not None:
+        fm_lines.append(f"estimated_cost_usd: {cost_usd:.6f}")
+    fm_lines.append("---\n\n")
+    final_content = "\n".join(fm_lines) + response_content
+
+    summary_filename = f"summary_{entry.id.replace(':', '_')}.md"
+    summary_p = summaries_dir / summary_filename
+
+    archived_path = None
+    if archive_previous and summary_p.exists():
+        archived_path = await asyncio.to_thread(_archive_existing_summary, entry.id, summary_p, entry.summary_model)
+
+    await asyncio.to_thread(atomic_write_text, summary_p, final_content)
+    source_hash = await asyncio.to_thread(hash_of, source_p)
+    hist_count = await asyncio.to_thread(_count_history_files, entry.id)
+
+    await asyncio.to_thread(
+        lib.add_or_update,
+        entry.id,
+        summary_path=str(summary_p),
+        summary_source_hash=source_hash,
+        summary_date=now_iso,
+        summary_model=model_used,
+        summary_model_id=model_id,
+        summary_thinking_level=eff_thinking,
+        summary_service_tier=eff_tier,
+        summary_input_tokens=in_tok,
+        summary_output_tokens=out_tok,
+        summary_cost_usd=cost_usd,
+        summary_history_count=hist_count,
+        content_hash=source_hash,
+    )
+    return summary_p, {
+        "entry_id": entry.id,
+        "used_llm": used_llm,
+        "model_used": model_used,
+        "model_id": model_id,
+        "thinking_level": eff_thinking,
+        "service_tier": eff_tier,
+        "input_tokens": in_tok or 0,
+        "output_tokens": out_tok or 0,
+        "cost_usd": cost_usd or 0.0,
+        "archived_previous": str(archived_path) if archived_path else None,
+        "history_count": hist_count,
+    }
+
+
 async def summarize_stale_transcripts(
     lib: ContextLibrary,
     force: bool = False,
@@ -160,17 +365,7 @@ async def summarize_stale_transcripts(
     if not stale_entries:
         return 0
 
-    meta_dir = Path(config.META_DIR)
-    guide_path = meta_dir / "guide_context.md"
-    ec_guide_text = (
-        (await asyncio.to_thread(guide_path.read_text, encoding="utf-8")).strip()
-        if guide_path.exists()
-        else None
-    )
-    non_ec_guide_text = await asyncio.to_thread(_build_sanitized_glossary_guide)
-
-    summaries_dir = Path(config.SUMMARIES_DIR)
-    summaries_dir.mkdir(parents=True, exist_ok=True)
+    ec_guide_text, non_ec_guide_text = await load_summary_guides()
 
     summarized_count = 0
     llm_calls = 0
@@ -189,76 +384,20 @@ async def summarize_stale_transcripts(
             await progress_cb(idx, total_stale, entry.title)
 
         logger.info(f"Summarizing: {entry.title} ({entry.date})")
-        source_text = await asyncio.to_thread(source_p.read_text, encoding="utf-8")
-        source_bytes = len(source_text.encode("utf-8"))
-        now_iso = datetime.now(timezone.utc).isoformat()
+        if delay_seconds > 0 and llm_calls > 0 and source_p.stat().st_size >= 5000:
+            await asyncio.sleep(delay_seconds)
 
-        if source_bytes < 5000:
-            logger.info(f"  -> Bypassing LLM (Size: {source_bytes} bytes). Using raw logs.")
-            model_used = "bypass (low-volume raw log)"
-            if "*No messages found for this period.*" in source_text:
-                response_content = "> **Note:** No activity recorded for this period."
-            else:
-                response_content = (
-                    "> **Note:** Insufficient activity to warrant AI summarization "
-                    "(volume below 5KB threshold). Direct logs included below.\n\n"
-                    f"```text\n{source_text.strip()}\n```\n"
-                )
-        else:
-            if delay_seconds > 0 and llm_calls > 0:
-                await asyncio.sleep(delay_seconds)
-
-            is_discord = entry.source_type == "discord_history"
-            guide_for_entry = ec_guide_text if entry.audience_tier == "ec" else non_ec_guide_text
-            system_prompt = render_template(
-                "prompts/transcript_summary.j2",
-                is_discord=is_discord,
-                confidentiality_note=entry.confidentiality_note,
-                guide_text=guide_for_entry,
-            )
-
-            req = LLMRequest(
-                task_type=TaskType.STRONG.value,
-                prompt=f"Title: {entry.title}\nDate: {entry.date}\n\n{source_text}",
-                system=system_prompt,
-                response_schema=TranscriptSummaryResponse.model_json_schema(),
-            )
-
-            response = await route_with_retry(req)
+        _, meta = await summarize_single_entry(
+            lib,
+            entry,
+            usage_tag="transcript_summary",
+            archive_previous=True,
+            ec_guide_text=ec_guide_text,
+            non_ec_guide_text=non_ec_guide_text,
+            guides_loaded=True,
+        )
+        if meta["used_llm"]:
             llm_calls += 1
-            model_used = response.model_used
-            logger.info(f"  -> Completed via {model_used} (in={response.input_tokens}, out={response.output_tokens})")
-            try:
-                response_content = TranscriptSummaryResponse.model_validate_json(response.content).markdown_summary
-            except Exception as e:
-                logger.error(f"Failed to parse TranscriptSummaryResponse JSON: {e}")
-                response_content = response.content
-
-        frontmatter = (
-            f"---\n"
-            f"date_generated: {now_iso}\n"
-            f"model_used: {model_used}\n"
-            f"source_id: {entry.id}\n"
-            f"source_date: {entry.date}\n"
-            f"audience_tier: {entry.audience_tier}\n"
-            f"---\n\n"
-        )
-        final_content = frontmatter + response_content
-        summary_filename = f"summary_{entry.id.replace(':', '_')}.md"
-        summary_p = summaries_dir / summary_filename
-        await asyncio.to_thread(atomic_write_text, summary_p, final_content)
-
-        source_hash = await asyncio.to_thread(hash_of, source_p)
-        # Flush per item so progress survives crashes and does not hold batch state across long LLM awaits.
-        await asyncio.to_thread(
-            lib.add_or_update,
-            entry.id,
-            summary_path=str(summary_p),
-            summary_source_hash=source_hash,
-            summary_date=now_iso,
-            summary_model=model_used,
-            content_hash=source_hash,
-        )
         summarized_count += 1
 
     return summarized_count
