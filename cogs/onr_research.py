@@ -24,7 +24,7 @@ from pipeline.onr.orchestrator import (
     run_sync_pipeline,
 )
 from pipeline.onr.scraper import fetch_and_filter_new_papers
-from pipeline.onr.weekly_digest import build_weekly_top_papers_export
+from pipeline.onr.weekly_digest import build_weekly_top_papers_export, ensure_tuesday_video_edition
 from services.cache import get as cache_get, put as cache_put
 from utils.checks import _has_permission, require_clearance
 from utils.discord_utils import channel_matches, report_error, resolve_text_channel, send_report, text_to_file
@@ -199,6 +199,20 @@ class ONRResearchCog(commands.GroupCog, group_name="onr", group_description="ONR
     def cog_unload(self):
         self.poll_arxiv_task.cancel()
 
+    async def _maybe_queue_weekly_edition(self, now: datetime | None = None):
+        tz = ZoneInfo(config.ONR_POLL_TIMEZONE)
+        local_now = now.astimezone(tz) if now else datetime.now(tz)
+        if local_now.weekday() != 1:
+            return None
+        guild = self.bot.get_guild(config.DISCORD_GUILD_ID)
+        if not guild:
+            return None
+        try:
+            return await ensure_tuesday_video_edition(guild, now=local_now)
+        except Exception as e:
+            logger.exception(f"Failed to queue Tuesday weekly video edition: {e}")
+            return None
+
     @tasks.loop(time=_get_poll_time())
     async def poll_arxiv_task(self):
         await self.bot.wait_until_ready()
@@ -207,6 +221,7 @@ class ONRResearchCog(commands.GroupCog, group_name="onr", group_description="ONR
             f"(Scheduled: {config.ONR_POLL_TIME} {config.ONR_POLL_TIMEZONE})..."
         )
         await run_sync_pipeline(self.bot)
+        await self._maybe_queue_weekly_edition()
 
     @commands.Cog.listener()
     async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent):
@@ -292,6 +307,31 @@ class ONRResearchCog(commands.GroupCog, group_name="onr", group_description="ONR
             )
         except Exception as e:
             await report_error(interaction, e, "Failed to run manual ONR sync")
+
+    @app_commands.command(
+        name="weekly-edition",
+        description="Manually export this Tuesday's Top 5 cohort for social video rendering (Admin).",
+    )
+    @app_commands.describe(force="Overwrite this week's edition if it already exists (default: False)")
+    @require_clearance("ec_admin", guild_only=True)
+    async def weekly_edition(self, interaction: discord.Interaction, force: bool = False):
+        try:
+            await interaction.response.defer(ephemeral=True)
+            edition = await ensure_tuesday_video_edition(interaction.guild, force=force)
+            if edition is None:
+                return await interaction.followup.send(
+                    "ℹ️ This Tuesday's weekly edition is already queued. Pass `force:True` to re-export.",
+                    ephemeral=True,
+                )
+            await interaction.followup.send(
+                f"✅ Queued edition **`{edition.edition_id}`** (`{edition.overall_status}`, "
+                f"{len(edition.featured_arxiv_ids)} paper(s)).\n"
+                f"Export path: `{edition.top5_export_path}`\n"
+                f"*`onm-content-ops` will automatically render and post it for review (or run `/onm-social render edition_id:{edition.edition_id}`).*",
+                ephemeral=True,
+            )
+        except Exception as e:
+            await report_error(interaction, e, "Failed to create weekly video edition")
 
     @app_commands.command(name="get", description="Test fetching and formatting a paper privately.")
     @app_commands.describe(arxiv_id="Specific arXiv ID (e.g. 2607.00286). Leave blank for latest matching query.")

@@ -41,7 +41,7 @@ BOTS = {
         log_file="logs/onm_content_ops.log",
         cogs=[
             'cogs.admin', 'cogs.github_projects', 'cogs.pr_automation',
-            'cogs.menu_content_ops', 'cogs.event_ops'
+            'cogs.menu_content_ops', 'cogs.event_ops', 'cogs.social_publishing'
         ],
         dependencies=[
             "pipeline/pr_automation/",
