@@ -162,6 +162,10 @@ class UpgradeJobManager:
             self.state["finished_at"] = datetime.now(timezone.utc).isoformat()
 
 
+CSRF_TOKEN_KEY = web.AppKey("csrf_token", str)
+JOBS_KEY = web.AppKey("jobs", UpgradeJobManager)
+
+
 def _parse_upgrade_payload(body: dict[str, Any]) -> dict[str, Any]:
     raw_ids = body.get("entry_ids")
     if not isinstance(raw_ids, list) or not raw_ids or not all(isinstance(x, str) and x.strip() for x in raw_ids):
@@ -212,8 +216,8 @@ def create_app(csrf_token: str | None = None) -> web.Application:
         return await handler(request)
 
     app = web.Application(middlewares=[csrf_middleware])
-    app["csrf_token"] = token
-    app["jobs"] = jobs
+    app[CSRF_TOKEN_KEY] = token
+    app[JOBS_KEY] = jobs
 
     async def handle_index(_request: web.Request) -> web.Response:
         html_path = PROJECT_ROOT / "tool" / "library_dashboard.html"
@@ -222,6 +226,12 @@ def create_app(csrf_token: str | None = None) -> web.Application:
         raw_html = await asyncio.to_thread(html_path.read_text, encoding="utf-8")
         rendered = raw_html.replace("__ONM_CSRF_TOKEN__", json.dumps(token))
         return web.Response(text=rendered, content_type="text/html")
+
+    async def handle_favicon(_request: web.Request) -> web.StreamResponse:
+        logo_path = PROJECT_ROOT / "pipeline" / "video" / "assets" / "ONM-logo.png"
+        if logo_path.is_file():
+            return web.FileResponse(path=logo_path)
+        return web.Response(status=204)
 
     async def handle_explorer(_request: web.Request) -> web.Response:
         exp_path = PROJECT_ROOT / "tool" / "explorer.html"
@@ -296,6 +306,7 @@ def create_app(csrf_token: str | None = None) -> web.Application:
 
     app.on_cleanup.append(on_cleanup)
     app.router.add_get("/", handle_index)
+    app.router.add_get("/favicon.ico", handle_favicon)
     app.router.add_get("/explorer", handle_explorer)
     app.router.add_get("/api/health", handle_health)
     app.router.add_get("/api/inventory", handle_inventory)

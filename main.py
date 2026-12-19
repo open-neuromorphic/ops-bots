@@ -35,6 +35,7 @@ def stop_all_services():
     else:
         for bot_name in BOTS:
             ProcessSupervisor.stop_local_process(f".{bot_name}.pid")
+        ProcessSupervisor.stop_local_process(".library_dashboard.pid", expected_cmd="library_dashboard.py")
         ProcessSupervisor.stop_local_process(".tray.pid")
     print("Services stopped successfully.")
 
@@ -60,6 +61,7 @@ def run_monthly_digest():
 MENU_OPTIONS = [
     ("Launch / Restart Master Service Framework", launch_all_services),
     ("Stop All Active Services", stop_all_services),
+    ("Open Local Library & Summary Upgrade Dashboard", lambda: run_script("ops/library_dashboard.py", "--open")),
     ("Compile Bot Source Code Context Bundle for AI", lambda: run_script("generate_context.py")),
     ("Unified Sync of Local Sources to Library schema", lambda: run_script("ops/sync_sources.py")),
     ("Sync GitHub Snapshot Docs to Library", lambda: run_script("ops/sync_snapshot_docs.py")),
@@ -84,7 +86,7 @@ def display_menu():
     print("======================================================")
     print("            ONM SYSTEM CENTRAL CONTROL MENU           ")
     print("======================================================")
-    print(f"  System Status:")
+    print("  System Status:")
     print(f"    - Running Environment: [{'systemd --user' if systemd_active else 'Legacy PID Tracker'}]")
     print(f"    - Master Service Active: [{'YES' if service_running else 'NO'}]")
     print(f"    - Active Discord Bots:   [{bots_status}]")

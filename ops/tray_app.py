@@ -7,6 +7,8 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
+import webbrowser
 from dotenv import load_dotenv
 from PIL import Image, ImageDraw
 
@@ -30,6 +32,8 @@ except ValueError:
 from gi.repository import GLib, Gtk
 
 TRAY_PID_FILE = ".tray.pid"
+DASHBOARD_PID_FILE = ".library_dashboard.pid"
+DASHBOARD_LOG_FILE = "logs/library_dashboard.log"
 CRASH_RESTART_MAX = 3
 CRASH_RESTART_WINDOW_SECONDS = 300.0
 
@@ -97,6 +101,64 @@ class BotTrayApp:
             return False
         return bool(os.getenv(manifest.token_env) or os.getenv("DISCORD_BOT_TOKEN"))
 
+    def _dashboard_url(self) -> str:
+        return f"http://{config.LIBRARY_DASHBOARD_HOST}:{config.LIBRARY_DASHBOARD_PORT}/"
+
+    def is_dashboard_running(self) -> bool:
+        if os.path.exists(DASHBOARD_PID_FILE):
+            try:
+                with open(DASHBOARD_PID_FILE, "r", encoding="utf-8") as f:
+                    pid = int(f.read().strip())
+                return ProcessSupervisor.is_process_running(pid, expected_cmd="library_dashboard.py")
+            except (OSError, ValueError):
+                pass
+        return False
+
+    def open_library_dashboard(self, *args):
+        url = self._dashboard_url()
+        if not self.is_dashboard_running():
+            venv_python = os.path.join(os.getcwd(), ".venv", "bin", "python3")
+            if not os.path.exists(venv_python):
+                venv_python = sys.executable
+            env = os.environ.copy()
+            env["PYTHONPATH"] = os.getcwd() + os.pathsep + env.get("PYTHONPATH", "")
+            ProcessSupervisor.start_local_process(
+                cmd=[
+                    venv_python,
+                    "ops/library_dashboard.py",
+                    "--host",
+                    config.LIBRARY_DASHBOARD_HOST,
+                    "--port",
+                    str(config.LIBRARY_DASHBOARD_PORT),
+                ],
+                pid_file=DASHBOARD_PID_FILE,
+                log_file=DASHBOARD_LOG_FILE,
+                env=env,
+            )
+
+            def _wait_and_open():
+                health_url = f"{url}api/health"
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    try:
+                        with urllib.request.urlopen(health_url, timeout=0.5) as resp:
+                            if resp.status == 200:
+                                break
+                    except Exception:
+                        time.sleep(0.15)
+                webbrowser.open(url)
+                bot_states = {key: self.is_bot_running(key) for key in BOTS}
+                GLib.idle_add(self._update_ui_state, bot_states, self.is_ai_running(), self.is_dashboard_running())
+
+            threading.Thread(target=_wait_and_open, daemon=True).start()
+        else:
+            webbrowser.open(url)
+
+    def stop_library_dashboard(self, *args):
+        ProcessSupervisor.stop_local_process(DASHBOARD_PID_FILE, expected_cmd="library_dashboard.py")
+        bot_states = {key: self.is_bot_running(key) for key in BOTS}
+        GLib.idle_add(self._update_ui_state, bot_states, self.is_ai_running(), False)
+
     def _autostart_on_boot(self):
         if not self._shutting_down:
             self.start_all_bots()
@@ -119,7 +181,6 @@ class BotTrayApp:
                 self.stop_bot(bot_key)
             return
 
-        # Signal all running bots in parallel so shutdown finishes well within systemd TimeoutStopSec.
         targets: list[tuple[str, str, int, str]] = []
         for bot_key, manifest in BOTS.items():
             pid_file = self._get_pid_file(bot_key)
@@ -188,6 +249,7 @@ class BotTrayApp:
         self._shutting_down = True
         self.stop_all_bots()
         self.stop_local_ai()
+        self.stop_library_dashboard()
 
         if os.path.exists(TRAY_PID_FILE):
             try:
@@ -204,17 +266,10 @@ class BotTrayApp:
             size = 256
             image = Image.new("RGBA", (size, size), color=(0, 0, 0, 0))
             draw = ImageDraw.Draw(image)
-
-            bot_colors = {
-                "on": (67, 160, 71, 255),
-                "warn": (251, 140, 0, 255),
-                "off": (229, 57, 53, 255),
-            }
+            bot_colors = {"on": (67, 160, 71, 255), "warn": (251, 140, 0, 255), "off": (229, 57, 53, 255)}
             draw.chord([32, 32, 224, 224], 90, 270, fill=bot_colors[bot_state])
-
             ai_color = (33, 150, 243, 255) if ai_on else (158, 158, 158, 255)
             draw.chord([32, 32, 224, 224], 270, 90, fill=ai_color)
-
             out_path = os.path.join(self.icon_dir, f"{filename}.png")
             image.resize((64, 64), Image.Resampling.LANCZOS).save(out_path)
 
@@ -262,21 +317,39 @@ class BotTrayApp:
             bot_submenu.append(restart_item)
 
             bot_submenu.append(Gtk.SeparatorMenuItem())
-
             log_item = Gtk.MenuItem(label="View Logs")
             log_item.connect("activate", lambda _, log=manifest.log_file: self.open_log_terminal(log))
             bot_submenu.append(log_item)
 
             self.menu.append(bot_item)
-
             self.bot_menu_items[bot_key] = {
-                "status": status_item,
-                "start": start_item,
-                "stop": stop_item,
-                "restart": restart_item,
+                "status": status_item, "start": start_item, "stop": stop_item, "restart": restart_item
             }
 
         self.menu.append(Gtk.SeparatorMenuItem())
+
+        dash_item = Gtk.MenuItem(label="Library Dashboard")
+        dash_submenu = Gtk.Menu()
+        dash_item.set_submenu(dash_submenu)
+
+        self.menu_dash_status = Gtk.MenuItem(label="Status: Stopped (On-Demand)")
+        self.menu_dash_status.set_sensitive(False)
+        dash_submenu.append(self.menu_dash_status)
+
+        dash_open = Gtk.MenuItem(label="Open in Browser")
+        dash_open.connect("activate", self.open_library_dashboard)
+        dash_submenu.append(dash_open)
+
+        self.menu_dash_stop = Gtk.MenuItem(label="Stop Server")
+        self.menu_dash_stop.connect("activate", self.stop_library_dashboard)
+        self.menu_dash_stop.set_sensitive(False)
+        dash_submenu.append(self.menu_dash_stop)
+
+        dash_submenu.append(Gtk.SeparatorMenuItem())
+        dash_logs = Gtk.MenuItem(label="View Logs")
+        dash_logs.connect("activate", lambda _: self.open_log_terminal(DASHBOARD_LOG_FILE))
+        dash_submenu.append(dash_logs)
+        self.menu.append(dash_item)
 
         ai_item = Gtk.MenuItem(label="Local AI Server")
         ai_submenu = Gtk.Menu()
@@ -295,13 +368,16 @@ class BotTrayApp:
         ai_submenu.append(self.menu_ai_stop)
 
         ai_submenu.append(Gtk.SeparatorMenuItem())
-
         self.menu_ai_logs = Gtk.MenuItem(label="View Logs")
         self.menu_ai_logs.connect("activate", lambda _: self.open_log_terminal("logs/llama_server.log"))
         ai_submenu.append(self.menu_ai_logs)
 
         self.menu.append(ai_item)
         self.menu.append(Gtk.SeparatorMenuItem())
+
+        item_open_dash = Gtk.MenuItem(label="Open Library & Summary Dashboard")
+        item_open_dash.connect("activate", self.open_library_dashboard)
+        self.menu.append(item_open_dash)
 
         item_start_all = Gtk.MenuItem(label="Start All Bots")
         item_start_all.connect("activate", self.start_all_bots)
@@ -346,35 +422,29 @@ class BotTrayApp:
     def _monitor_processes(self):
         while not self._shutting_down:
             bot_states, ai_running = self.check_and_supervise_once()
-            GLib.idle_add(self._update_ui_state, bot_states, ai_running)
+            GLib.idle_add(self._update_ui_state, bot_states, ai_running, self.is_dashboard_running())
             time.sleep(3)
 
-    def _update_ui_state(self, bot_states: dict, ai_running: bool):
+    def _update_ui_state(self, bot_states: dict, ai_running: bool, dashboard_running: bool | None = None):
         configured = [key for key in BOTS if self._has_bot_token(key)] or list(BOTS.keys())
         running_count = sum(1 for key in configured if bot_states.get(key))
         total_count = len(configured)
 
         if running_count == 0:
-            bot_state_key = "off"
-            bot_str = "ALL OFF"
+            bot_state_key, bot_str = "off", "ALL OFF"
         elif running_count < total_count:
-            bot_state_key = "warn"
-            bot_str = f"{running_count}/{total_count} BOTS!"
+            bot_state_key, bot_str = "warn", f"{running_count}/{total_count} BOTS!"
         else:
-            bot_state_key = "on"
-            bot_str = f"{running_count}/{total_count} BOTS"
+            bot_state_key, bot_str = "on", f"{running_count}/{total_count} BOTS"
 
         icon_name = f"bot_{bot_state_key}_ai_{'on' if ai_running else 'off'}"
         self.indicator.set_icon_full(icon_name, "ONM Bot")
-
-        ai_str = "AI" if ai_running else "OFF"
-        self.indicator.set_label(f"{bot_str} | {ai_str}", "ONM Bot")
+        self.indicator.set_label(f"{bot_str} | {'AI' if ai_running else 'OFF'}", "ONM Bot")
 
         for bot_key, is_running in bot_states.items():
             items = self.bot_menu_items.get(bot_key)
             if not items:
                 continue
-
             items["status"].set_label(f"Status: {'Running' if is_running else 'Stopped'}")
             items["start"].set_sensitive(not is_running)
             items["stop"].set_sensitive(is_running)
@@ -383,6 +453,9 @@ class BotTrayApp:
         self.menu_ai_start.set_sensitive(not ai_running)
         self.menu_ai_stop.set_sensitive(ai_running)
 
+        dash_on = self.is_dashboard_running() if dashboard_running is None else dashboard_running
+        self.menu_dash_status.set_label(f"Status: {'Online' if dash_on else 'Stopped (On-Demand)'}")
+        self.menu_dash_stop.set_sensitive(dash_on)
         return False
 
     def start_bot(self, bot_name: str):
