@@ -72,6 +72,7 @@ class Settings(BaseSettings):
     VOLUNTEER_CONTENT_ROLE_IDS: str = ""
 
     DOCUMENT_ID: str | None = None
+    LINKEDIN_AUTHOR_URN: str | None = get_conf("social_publishing.linkedin_author_urn", None)
 
 
 settings = Settings()
@@ -129,6 +130,7 @@ ARTIFACTS_DIR: str = os.path.join(LIBRARY_BASE_DIR, "artifacts")
 DIGESTS_DIR: str = os.path.join(ARTIFACTS_DIR, "digests")
 SUMMARIES_DIR: str = os.path.join(ARTIFACTS_DIR, "summaries")
 ONR_HANDOFF_DIR: str = os.path.join(ARTIFACTS_DIR, "onr_handoffs")
+SOCIAL_VIDEOS_DIR: str = os.path.join(ARTIFACTS_DIR, "social_videos")
 META_DIR: str = os.path.join(LIBRARY_BASE_DIR, "meta")
 CACHE_DIR: str = os.path.join(LIBRARY_BASE_DIR, "cache")
 STATE_DIR: str = os.path.join(LIBRARY_BASE_DIR, "state")
@@ -180,3 +182,28 @@ DISCORD_CHANNELS: list[DiscordChannelSource] = [DiscordChannelSource(**c) for c 
 
 _raw_repos = get_conf("github.watch_repos", [])
 GITHUB_REPOS: list[GitHubRepoSource] = [GitHubRepoSource(**r) for r in _raw_repos]
+
+
+def _resolve_channel_ref(ref: int | str) -> int | str:
+    if isinstance(ref, str) and not ref.strip().isdigit():
+        matched = next((c for c in DISCORD_CHANNELS if c.key == ref), None)
+        if matched:
+            if matched.channel_id is not None:
+                return matched.channel_id
+            if matched.channel_name:
+                return matched.channel_name
+    return ref
+
+
+_raw_social_channel: int | str = get_conf(
+    "social_publishing.review_channel",
+    get_conf("social_publishing.social_media_channel", "social-media"),
+)
+SOCIAL_MEDIA_CHANNEL: int | str = _resolve_channel_ref(_raw_social_channel)
+LINKEDIN_AUTHOR_URN: str | None = settings.LINKEDIN_AUTHOR_URN
+DISCORD_INVITE_URL: str = str(
+    get_conf("social_publishing.discord_invite_url", "https://discord.gg/Xr5jzTQSpC")
+)
+SOCIAL_VIDEO_FPS: int = int(get_conf("social_publishing.video_fps", 30))
+SOCIAL_VIDEO_TRANSITION: str = str(get_conf("social_publishing.video_transition", "smoothleft"))
+SOCIAL_VIDEO_XFADE_SECONDS: float = float(get_conf("social_publishing.video_xfade_seconds", 0.50))

@@ -110,8 +110,11 @@ def test_build_weekly_export_excludes_bot_and_filters_window():
     mock_guild = MagicMock(spec=discord.Guild)
     mock_guild.id = 999
 
+    mock_disc = MagicMock()
+    mock_disc.name = "research"
+
     with patch("pipeline.onr.weekly_digest.resolve_text_channel", return_value=mock_channel), \
-         patch("pipeline.onr.weekly_digest.resolve_discussion_channel", return_value=MagicMock(name="research")), \
+         patch("pipeline.onr.weekly_digest.resolve_discussion_channel", return_value=mock_disc), \
          patch("pipeline.onr.weekly_digest.onr_stats_store.list_all_async", AsyncMock(return_value=states)), \
          patch("pipeline.onr.weekly_digest.onr_papers_store.get_async", AsyncMock(side_effect=lambda k: papers.get(k))):
         export = asyncio.run(build_weekly_top_papers_export(mock_guild, days=7, limit=5))

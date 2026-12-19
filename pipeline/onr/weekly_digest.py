@@ -139,6 +139,10 @@ async def build_weekly_top_papers_export(
 
     disc_chan = resolve_discussion_channel(guild)
     disc_name = getattr(disc_chan, "name", None)
+    if not isinstance(disc_name, str):
+        disc_name = None
+    if not isinstance(disc_name, str):
+        disc_name = None
     if not disc_name and isinstance(config.ONR_DISCUSSION_CHANNEL, str) and not config.ONR_DISCUSSION_CHANNEL.isdigit():
         disc_name = config.ONR_DISCUSSION_CHANNEL
 

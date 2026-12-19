@@ -45,7 +45,9 @@ BOTS = {
         ],
         dependencies=[
             "pipeline/pr_automation/",
-            "templates/prompts/pr_generate.j2"
+            "pipeline/video/",
+            "templates/prompts/pr_generate.j2",
+            "templates/social/"
         ]
     ),
     "onm-research": BotManifest(
@@ -75,6 +77,7 @@ CORE_FILES = [
     "models/taxonomies.py",
     "models/onr.py",
     "models/fireflies.py",
+    "models/social.py",
     "context_engine/",
     "requirements.txt",
     "config.py",

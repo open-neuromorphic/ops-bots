@@ -16,6 +16,13 @@
         "channel_name": "leadership-private",
         "category_tag": "leadership",
         "audience_tier": "ec"
+      },
+      {
+        "key": "social-media",
+        "channel_id": 555555555555555555,
+        "channel_name": "social-media-coordination",
+        "category_tag": "social-media",
+        "audience_tier": "volunteer"
       }
     ]
   },
@@ -77,5 +84,13 @@
     "max_logo_bytes": 5000000,
     "allowed_logo_types": "image/png,image/jpeg,image/gif,image/webp",
     "image_fetch_timeout_seconds": 20
+  },
+  "social_publishing": {
+    "review_channel": "social-media",
+    "discord_invite_url": "https://discord.gg/Xr5jzTQSpC",
+    "linkedin_author_urn": "urn:li:organization:00000000",
+    "video_fps": 30,
+    "video_transition": "smoothleft",
+    "video_xfade_seconds": 0.5
   }
 }
