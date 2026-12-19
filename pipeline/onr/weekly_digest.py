@@ -1,19 +1,24 @@
+import asyncio
 import logging
 from datetime import datetime, time as dt_time, timedelta, timezone
+from pathlib import Path
 from typing import List
 from zoneinfo import ZoneInfo
 import discord
 
 import config
 from models.onr import WeeklyTopPaperItem, WeeklyTopPapersExport, WeeklyWindow
+from models.social import PlatformPublishState, WeeklyVideoEdition
 from pipeline.onr.handoff import determine_tier
 from pipeline.onr.orchestrator import onr_papers_store, onr_stats_store, resolve_discussion_channel
 from services.arxiv import clean_latex, format_license_uri
+from services.state_store import TypedStateStore
 from utils.discord_utils import resolve_text_channel
 
 logger = logging.getLogger(__name__)
 
 FEED_STATUSES = {"proposed", "active", "completed", "expired"}
+social_editions_store = TypedStateStore(WeeklyVideoEdition, "social_editions")
 
 
 def format_authors_display(authors: List[str]) -> str:
@@ -141,8 +146,6 @@ async def build_weekly_top_papers_export(
     disc_name = getattr(disc_chan, "name", None)
     if not isinstance(disc_name, str):
         disc_name = None
-    if not isinstance(disc_name, str):
-        disc_name = None
     if not disc_name and isinstance(config.ONR_DISCUSSION_CHANNEL, str) and not config.ONR_DISCUSSION_CHANNEL.isdigit():
         disc_name = config.ONR_DISCUSSION_CHANNEL
 
@@ -231,3 +234,72 @@ async def build_weekly_top_papers_export(
         limit=limit,
         items=ranked,
     )
+
+
+async def ensure_tuesday_video_edition(
+    guild: discord.Guild,
+    now: datetime | None = None,
+    force: bool = False,
+    limit: int = 5,
+) -> WeeklyVideoEdition | None:
+    """
+    Exports the current Tuesday [T-14d, T-7d) cohort and queues a WeeklyVideoEdition
+    in STATE_DIR/social_editions/ for onm-content-ops to render and review.
+    Returns None if the edition already exists and force=False.
+    """
+    ref = now.astimezone(timezone.utc) if now else datetime.now(timezone.utc)
+    start_utc, end_utc, edition_id = get_tuesday_cohort_bounds(reference_dt=ref)
+
+    if not force:
+        existing = await social_editions_store.get_async(edition_id)
+        if existing is not None:
+            return None
+
+    prior_editions = await social_editions_store.list_all_async()
+    previously_featured = {
+        arxiv_id
+        for ed in prior_editions
+        if ed.edition_id != edition_id
+        for arxiv_id in ed.featured_arxiv_ids
+    }
+
+    export = await build_weekly_top_papers_export(
+        guild,
+        days=7,
+        limit=limit,
+        min_age_days=7,
+        start_utc=start_utc,
+        end_utc=end_utc,
+        exclude_arxiv_ids=previously_featured,
+        now=ref,
+    )
+
+    export_path = Path(config.SOCIAL_VIDEOS_DIR) / edition_id / "top5_export.json"
+    await asyncio.to_thread(export_path.parent.mkdir, parents=True, exist_ok=True)
+    await asyncio.to_thread(export_path.write_text, export.model_dump_json(indent=2), encoding="utf-8")
+
+    featured_ids = [item.arxiv_id for item in export.items]
+    if featured_ids:
+        edition = WeeklyVideoEdition(
+            edition_id=edition_id,
+            created_at=ref.isoformat(),
+            overall_status="data_ready",
+            top5_export_path=str(export_path),
+            featured_arxiv_ids=featured_ids,
+            platforms={"linkedin": PlatformPublishState(status="pending_render")},
+        )
+    else:
+        edition = WeeklyVideoEdition(
+            edition_id=edition_id,
+            created_at=ref.isoformat(),
+            overall_status="skipped",
+            top5_export_path=str(export_path),
+            featured_arxiv_ids=[],
+            platforms={},
+        )
+
+    await social_editions_store.put_async(edition_id, edition)
+    logger.info(
+        f"Queued weekly social edition {edition_id} ({edition.overall_status}, {len(featured_ids)} paper(s))."
+    )
+    return edition

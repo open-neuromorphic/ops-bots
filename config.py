@@ -72,6 +72,7 @@ class Settings(BaseSettings):
     VOLUNTEER_CONTENT_ROLE_IDS: str = ""
 
     DOCUMENT_ID: str | None = None
+    LINKEDIN_ACCESS_TOKEN: str | None = None
     LINKEDIN_AUTHOR_URN: str | None = get_conf("social_publishing.linkedin_author_urn", None)
 
 
@@ -200,7 +201,9 @@ _raw_social_channel: int | str = get_conf(
     get_conf("social_publishing.social_media_channel", "social-media"),
 )
 SOCIAL_MEDIA_CHANNEL: int | str = _resolve_channel_ref(_raw_social_channel)
+LINKEDIN_ACCESS_TOKEN: str | None = settings.LINKEDIN_ACCESS_TOKEN
 LINKEDIN_AUTHOR_URN: str | None = settings.LINKEDIN_AUTHOR_URN
+LINKEDIN_API_VERSION: str = str(get_conf("social_publishing.linkedin_api_version", "202611"))
 DISCORD_INVITE_URL: str = str(
     get_conf("social_publishing.discord_invite_url", "https://discord.gg/Xr5jzTQSpC")
 )
