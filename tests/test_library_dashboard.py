@@ -8,7 +8,7 @@ from aiohttp.test_utils import TestClient, TestServer
 import config
 from context_engine.library_index import ContextLibrary
 from ops.library_dashboard import create_app
-from services.llm import LLMResponse
+from services.llm import GeminiAPIError, LLMResponse
 
 
 @pytest.fixture()
@@ -107,5 +107,55 @@ def test_dashboard_routes_csrf_upgrade_job_and_bundle_security(isolated_env):
             assert r_ok_b.status == 200
             r_bad_b = await client.get("/api/bundles/not_xml.txt")
             assert r_bad_b.status == 400
+
+    asyncio.run(_run())
+
+
+def test_dashboard_surfaces_job_error_and_api_probe_diagnosis(isolated_env):
+    ff_fmt = Path(config.FIREFLIES_FMT_DIR)
+    ff_fmt.mkdir(parents=True, exist_ok=True)
+    ec_src = ff_fmt / "2026-11-28_EC.txt"
+    ec_src.write_text("Executive committee discussion details. " * 250, encoding="utf-8")
+
+    lib = ContextLibrary()
+    lib.add_or_update(
+        "fireflies:ec1", title="EC Nov 28", date="2026-11-28", source_type="ec_transcript",
+        category_tag="ec-meeting", source_path=str(ec_src), audience_tier="ec",
+    )
+
+    async def fake_probe_call(req, model_override=None, has_fallback=False):
+        if model_override == "gemini-4-neon":
+            raise GeminiAPIError(429, "gemini-4-neon", "Quota exceeded: limit: 0 on free tier")
+        return LLMResponse(
+            content="OK",
+            model_used="gemini (gemini-4-hydrogen, thinking=low)",
+            model_id="gemini-4-hydrogen",
+            service_tier=req.service_tier,
+        )
+
+    async def _run():
+        app = create_app(csrf_token="tok-secret")
+        headers = {"X-ONM-CSRF": "tok-secret"}
+        async with TestClient(TestServer(app)) as client:
+            with patch("ops.library_dashboard._call_gemini", side_effect=fake_probe_call):
+                r_probe = await client.post("/api/probe", json={}, headers=headers)
+                assert r_probe.status == 200
+                data = await r_probe.json()
+                assert len(data["probes"]) == 4
+                assert "Pro billing credits" in data["diagnosis"]
+
+            err = GeminiAPIError(429, "gemini-4-neon", "Quota exceeded: limit: 0 on free tier")
+            with patch("pipeline.summarize.transcript.route_with_retry", AsyncMock(side_effect=err)):
+                r_up = await client.post("/api/upgrade", json={"entry_ids": ["fireflies:ec1"]}, headers=headers)
+                assert r_up.status == 202
+                for _ in range(30):
+                    job = await (await client.get("/api/job")).json()
+                    if job["status"] != "running":
+                        break
+                    await asyncio.sleep(0.02)
+
+            assert job["status"] == "failed"
+            assert "limit: 0 on free tier" in job["error"]
+            assert any("FAILED fireflies:ec1" in line for line in job["logs"])
 
     asyncio.run(_run())

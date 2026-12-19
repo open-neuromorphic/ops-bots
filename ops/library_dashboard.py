@@ -6,6 +6,7 @@ import logging
 import os
 import secrets
 import sys
+import time
 import uuid
 import webbrowser
 from datetime import datetime, timezone
@@ -21,6 +22,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 import config
 from context_engine.library_index import ContextLibrary
+from models.requests import LLMRequest
 from pipeline.summarize.upgrade import (
     UPGRADE_MODEL_CATALOG,
     build_library_inventory,
@@ -28,6 +30,7 @@ from pipeline.summarize.upgrade import (
     upgrade_entries,
 )
 from services.http import close_session
+from services.llm import GeminiAPIError, _call_gemini
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +58,80 @@ def _list_host_bundles() -> list[dict[str, Any]]:
             "mtime": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat(),
         })
     return out
+
+
+async def _run_model_probe(model: str, thinking: str, service_tier: str) -> dict[str, Any]:
+    req = LLMRequest(
+        task_type="strong",
+        prompt="Reply with the single word OK.",
+        model_override=model,
+        thinking_level=thinking,
+        service_tier=service_tier,
+        usage_tag="api_probe",
+        timeout_seconds=30.0,
+    )
+    t0 = time.monotonic()
+    try:
+        resp = await _call_gemini(req, model_override=model, has_fallback=False)
+        return {
+            "model": model,
+            "thinking_level": thinking,
+            "service_tier": service_tier,
+            "ok": True,
+            "http_status": 200,
+            "latency_ms": int((time.monotonic() - t0) * 1000),
+            "resolved_tier": resp.service_tier,
+            "reply": resp.content.strip()[:60],
+            "input_tokens": resp.input_tokens,
+            "output_tokens": resp.output_tokens,
+            "cost_usd": resp.estimated_cost_usd,
+            "error": None,
+        }
+    except GeminiAPIError as e:
+        return {
+            "model": model,
+            "thinking_level": thinking,
+            "service_tier": service_tier,
+            "ok": False,
+            "http_status": e.status,
+            "latency_ms": int((time.monotonic() - t0) * 1000),
+            "error": f"HTTP {e.status}: {e.message}",
+        }
+    except Exception as e:
+        return {
+            "model": model,
+            "thinking_level": thinking,
+            "service_tier": service_tier,
+            "ok": False,
+            "http_status": None,
+            "latency_ms": int((time.monotonic() - t0) * 1000),
+            "error": f"{type(e).__name__}: {e}",
+        }
+
+
+def _diagnose_probes(probes: list[dict[str, Any]]) -> str:
+    by_key = {(p["model"], p["service_tier"]): p for p in probes}
+    h_std = by_key.get(("gemini-4-hydrogen", "standard"))
+    h_flex = by_key.get(("gemini-4-hydrogen", "flex"))
+    n_std = by_key.get(("gemini-4-neon", "standard"))
+    n_flex = by_key.get(("gemini-4-neon", "flex"))
+
+    if n_flex and n_flex["ok"]:
+        return "Paid Tier + Flex confirmed: gemini-4-neon (flex, 50% off) is working cleanly."
+    if n_std and n_std["ok"] and n_flex and not n_flex["ok"]:
+        return "gemini-4-neon works on Standard tier, but Flex failed — switch Tier to 'standard' or inspect the Flex error below."
+    if h_std and h_std["ok"] and n_std and not n_std["ok"]:
+        if n_std.get("http_status") in (403, 429):
+            return (
+                "Your GEMINI_API_KEY works on gemini-4-hydrogen (Free/Standard) but was rejected on gemini-4-neon (Paid-only). "
+                "Check Google AI Studio -> API Keys: ensure secrets/.env uses a key from the Google Cloud project where you claimed your $10/mo Pro billing credits."
+            )
+        return "gemini-4-hydrogen works, but gemini-4-neon returned an error — inspect exact HTTP error below."
+    if h_flex and h_flex["ok"]:
+        return "gemini-4-hydrogen (flex) works; inspect Neon errors below."
+    if all(not p["ok"] for p in probes):
+        return "All probes failed — check GEMINI_API_KEY validity, billing status, and network connectivity."
+    return "Partial model access detected — inspect per-model statuses below."
 
 
 class UpgradeJobManager:
@@ -132,7 +209,7 @@ class UpgradeJobManager:
             self.state["current_title"] = title
             self.state["current_profile"] = profile
             self.state["logs"].append(f"[{idx}/{total}] Upgrading '{title}' via {profile}")
-            self.state["logs"] = self.state["logs"][-50:]
+            self.state["logs"] = self.state["logs"][-60:]
 
         try:
             lib = ContextLibrary()
@@ -149,10 +226,38 @@ class UpgradeJobManager:
                 cancel_event=self._cancel_event,
             )
             self.state["result"] = res
-            self.state["status"] = "cancelled" if res.get("stopped_reason") == "cancelled" else "completed"
+            for item in res.get("results", []):
+                st = item.get("status")
+                eid = item.get("entry_id")
+                if st == "failed":
+                    err_msg = item.get("error") or "Unknown error"
+                    self.state["logs"].append(f"FAILED {eid}: {err_msg}")
+                    if not self.state["error"]:
+                        self.state["error"] = err_msg
+                elif st == "skipped":
+                    self.state["logs"].append(f"SKIPPED {eid}: {item.get('reason')}")
+                elif st == "upgraded":
+                    self.state["logs"].append(
+                        f"OK {eid}: {item.get('model_used')} (in={item.get('input_tokens')}, out={item.get('output_tokens')}, ${item.get('cost_usd', 0):.4f})"
+                    )
+            if res.get("stopped_reason"):
+                self.state["logs"].append(f"Stopped: {res['stopped_reason']}")
+                if not self.state["error"] and res.get("failed", 0) > 0:
+                    self.state["error"] = res["stopped_reason"]
+
+            if res.get("stopped_reason") == "cancelled":
+                self.state["status"] = "cancelled"
+            elif res.get("failed", 0) > 0 and res.get("upgraded", 0) == 0:
+                self.state["status"] = "failed"
+            elif res.get("failed", 0) > 0:
+                self.state["status"] = "partial"
+            else:
+                self.state["status"] = "completed"
+
             self.state["logs"].append(
                 f"Done: {res['upgraded']} upgraded, {res['skipped']} skipped, {res['failed']} failed (${res['spent_usd']:.4f})."
             )
+            self.state["logs"] = self.state["logs"][-60:]
         except Exception as e:
             logger.exception(f"Upgrade job crashed: {e}")
             self.state["status"] = "failed"
@@ -242,6 +347,38 @@ def create_app(csrf_token: str | None = None) -> web.Application:
     async def handle_health(_request: web.Request) -> web.Response:
         return web.json_response({"ok": True, "pid": os.getpid()})
 
+    async def handle_probe(request: web.Request) -> web.Response:
+        if not config.GEMINI_API_KEY:
+            return web.json_response({"error": "GEMINI_API_KEY is not set in secrets/.env."}, status=400)
+        body: dict[str, Any] = {}
+        try:
+            if request.can_read_body:
+                raw = await request.text()
+                if raw.strip():
+                    body = json.loads(raw)
+        except Exception:
+            return web.json_response({"error": "Invalid JSON body."}, status=400)
+
+        custom_model = (body.get("model") or "").strip() or None
+        if custom_model:
+            if custom_model not in VALID_MODEL_IDS:
+                raise _bad_request(f"Unsupported model: {custom_model}")
+            thinking = (body.get("thinking_level") or "low").strip().lower()
+            tier = (body.get("service_tier") or "flex").strip().lower()
+            if thinking not in VALID_THINKING or tier not in VALID_TIERS:
+                raise _bad_request("Invalid thinking_level or service_tier.")
+            targets = [(custom_model, thinking, tier)]
+        else:
+            targets = [
+                ("gemini-4-hydrogen", "low", "standard"),
+                ("gemini-4-hydrogen", "low", "flex"),
+                ("gemini-4-neon", "low", "standard"),
+                ("gemini-4-neon", "low", "flex"),
+            ]
+
+        probes = [await _run_model_probe(m, th, tr) for m, th, tr in targets]
+        return web.json_response({"probes": probes, "diagnosis": _diagnose_probes(probes)})
+
     async def handle_inventory(_request: web.Request) -> web.Response:
         inv = await asyncio.to_thread(build_library_inventory, ContextLibrary())
         inv["bundles"] = await asyncio.to_thread(_list_host_bundles)
@@ -309,6 +446,7 @@ def create_app(csrf_token: str | None = None) -> web.Application:
     app.router.add_get("/favicon.ico", handle_favicon)
     app.router.add_get("/explorer", handle_explorer)
     app.router.add_get("/api/health", handle_health)
+    app.router.add_post("/api/probe", handle_probe)
     app.router.add_get("/api/inventory", handle_inventory)
     app.router.add_get("/api/entry", handle_entry)
     app.router.add_post("/api/estimate", handle_estimate)
