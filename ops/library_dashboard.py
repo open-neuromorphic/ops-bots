@@ -1,0 +1,332 @@
+#!/usr/bin/env python3
+import argparse
+import asyncio
+import json
+import logging
+import os
+import secrets
+import sys
+import uuid
+import webbrowser
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from aiohttp import web
+from dotenv import load_dotenv
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+import config
+from context_engine.library_index import ContextLibrary
+from pipeline.summarize.upgrade import (
+    UPGRADE_MODEL_CATALOG,
+    build_library_inventory,
+    get_entry_detail,
+    upgrade_entries,
+)
+from services.http import close_session
+
+logger = logging.getLogger(__name__)
+
+VALID_MODEL_IDS = {m["id"] for m in UPGRADE_MODEL_CATALOG}
+VALID_THINKING = {"minimal", "low", "medium", "high", "xhigh"}
+VALID_TIERS = {"standard", "flex"}
+
+
+def _bad_request(msg: str) -> web.HTTPBadRequest:
+    return web.HTTPBadRequest(content_type="application/json", text=json.dumps({"error": msg}))
+
+
+def _list_host_bundles() -> list[dict[str, Any]]:
+    bundles_dir = Path(config.ARTIFACTS_DIR) / "bundles"
+    if not bundles_dir.exists():
+        return []
+    out: list[dict[str, Any]] = []
+    for p in sorted(bundles_dir.glob("*.xml"), key=lambda x: x.stat().st_mtime, reverse=True)[:20]:
+        if not p.is_file():
+            continue
+        st = p.stat()
+        out.append({
+            "filename": p.name,
+            "size_bytes": st.st_size,
+            "mtime": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat(),
+        })
+    return out
+
+
+class UpgradeJobManager:
+    def __init__(self):
+        self._lock = asyncio.Lock()
+        self._task: asyncio.Task | None = None
+        self._cancel_event: asyncio.Event | None = None
+        self.state: dict[str, Any] = {"status": "idle"}
+
+    def snapshot(self) -> dict[str, Any]:
+        return dict(self.state)
+
+    def is_running(self) -> bool:
+        return self._task is not None and not self._task.done()
+
+    async def start(
+        self,
+        entry_ids: list[str],
+        *,
+        model_override: str | None = None,
+        thinking_level: str | None = None,
+        service_tier: str | None = None,
+        max_budget_usd: float | None = None,
+        bypass_small: bool = True,
+    ) -> dict[str, Any]:
+        async with self._lock:
+            if self.is_running():
+                raise RuntimeError("An upgrade job is already running.")
+            job_id = uuid.uuid4().hex[:8]
+            self._cancel_event = asyncio.Event()
+            self.state = {
+                "job_id": job_id,
+                "status": "running",
+                "started_at": datetime.now(timezone.utc).isoformat(),
+                "finished_at": None,
+                "current_index": 0,
+                "total": len(entry_ids),
+                "current_title": "",
+                "current_profile": "",
+                "logs": [],
+                "result": None,
+                "error": None,
+            }
+            self._task = asyncio.create_task(
+                self._run_job(
+                    entry_ids,
+                    model_override=model_override,
+                    thinking_level=thinking_level,
+                    service_tier=service_tier,
+                    max_budget_usd=max_budget_usd,
+                    bypass_small=bypass_small,
+                )
+            )
+            return self.snapshot()
+
+    async def cancel(self) -> dict[str, Any]:
+        if self._cancel_event and self.is_running():
+            self._cancel_event.set()
+            self.state["logs"].append("Cancellation requested; stopping after current item...")
+        return self.snapshot()
+
+    async def _run_job(
+        self,
+        entry_ids: list[str],
+        *,
+        model_override: str | None,
+        thinking_level: str | None,
+        service_tier: str | None,
+        max_budget_usd: float | None,
+        bypass_small: bool,
+    ) -> None:
+        async def _progress(idx: int, total: int, title: str, profile: str) -> None:
+            self.state["current_index"] = idx
+            self.state["total"] = total
+            self.state["current_title"] = title
+            self.state["current_profile"] = profile
+            self.state["logs"].append(f"[{idx}/{total}] Upgrading '{title}' via {profile}")
+            self.state["logs"] = self.state["logs"][-50:]
+
+        try:
+            lib = ContextLibrary()
+            res = await upgrade_entries(
+                lib,
+                entry_ids,
+                model_override=model_override,
+                thinking_level=thinking_level,
+                service_tier=service_tier,
+                max_budget_usd=max_budget_usd,
+                dry_run=False,
+                bypass_small=bypass_small,
+                progress_cb=_progress,
+                cancel_event=self._cancel_event,
+            )
+            self.state["result"] = res
+            self.state["status"] = "cancelled" if res.get("stopped_reason") == "cancelled" else "completed"
+            self.state["logs"].append(
+                f"Done: {res['upgraded']} upgraded, {res['skipped']} skipped, {res['failed']} failed (${res['spent_usd']:.4f})."
+            )
+        except Exception as e:
+            logger.exception(f"Upgrade job crashed: {e}")
+            self.state["status"] = "failed"
+            self.state["error"] = str(e)
+            self.state["logs"].append(f"Error: {e}")
+        finally:
+            self.state["finished_at"] = datetime.now(timezone.utc).isoformat()
+
+
+def _parse_upgrade_payload(body: dict[str, Any]) -> dict[str, Any]:
+    raw_ids = body.get("entry_ids")
+    if not isinstance(raw_ids, list) or not raw_ids or not all(isinstance(x, str) and x.strip() for x in raw_ids):
+        raise _bad_request("entry_ids must be a non-empty list of entry ID strings.")
+
+    model = (body.get("model_override") or "").strip() or None
+    if model and model not in VALID_MODEL_IDS:
+        raise _bad_request(f"Unsupported model_override: {model}")
+
+    thinking = (body.get("thinking_level") or "").strip().lower() or None
+    if thinking and thinking not in VALID_THINKING:
+        raise _bad_request(f"Unsupported thinking_level: {thinking}")
+
+    tier = (body.get("service_tier") or "").strip().lower() or None
+    if tier and tier not in VALID_TIERS:
+        raise _bad_request(f"Unsupported service_tier: {tier}")
+
+    raw_cap = body.get("max_budget_usd")
+    max_budget: float | None = None
+    if raw_cap not in (None, ""):
+        try:
+            max_budget = float(raw_cap)
+            if max_budget < 0:
+                raise ValueError
+        except (TypeError, ValueError):
+            raise _bad_request("max_budget_usd must be a non-negative number.")
+
+    return {
+        "entry_ids": [x.strip() for x in raw_ids],
+        "model_override": model,
+        "thinking_level": thinking,
+        "service_tier": tier,
+        "max_budget_usd": max_budget,
+        "bypass_small": bool(body.get("bypass_small", True)),
+    }
+
+
+def create_app(csrf_token: str | None = None) -> web.Application:
+    token = csrf_token or secrets.token_urlsafe(24)
+    jobs = UpgradeJobManager()
+
+    @web.middleware
+    async def csrf_middleware(request: web.Request, handler):
+        if request.method not in ("GET", "HEAD", "OPTIONS"):
+            header_tok = request.headers.get("X-ONM-CSRF", "")
+            if not secrets.compare_digest(header_tok, token):
+                return web.json_response({"error": "Invalid or missing CSRF token."}, status=403)
+        return await handler(request)
+
+    app = web.Application(middlewares=[csrf_middleware])
+    app["csrf_token"] = token
+    app["jobs"] = jobs
+
+    async def handle_index(_request: web.Request) -> web.Response:
+        html_path = PROJECT_ROOT / "tool" / "library_dashboard.html"
+        if not html_path.is_file():
+            return web.Response(text="Dashboard UI missing at tool/library_dashboard.html", status=500)
+        raw_html = await asyncio.to_thread(html_path.read_text, encoding="utf-8")
+        rendered = raw_html.replace("__ONM_CSRF_TOKEN__", json.dumps(token))
+        return web.Response(text=rendered, content_type="text/html")
+
+    async def handle_explorer(_request: web.Request) -> web.Response:
+        exp_path = PROJECT_ROOT / "tool" / "explorer.html"
+        if not exp_path.is_file():
+            return web.Response(text="Explorer UI missing at tool/explorer.html", status=404)
+        return web.Response(text=await asyncio.to_thread(exp_path.read_text, encoding="utf-8"), content_type="text/html")
+
+    async def handle_health(_request: web.Request) -> web.Response:
+        return web.json_response({"ok": True, "pid": os.getpid()})
+
+    async def handle_inventory(_request: web.Request) -> web.Response:
+        inv = await asyncio.to_thread(build_library_inventory, ContextLibrary())
+        inv["bundles"] = await asyncio.to_thread(_list_host_bundles)
+        inv["job"] = jobs.snapshot()
+        inv["gemini_configured"] = bool(config.GEMINI_API_KEY)
+        return web.json_response(inv)
+
+    async def handle_entry(request: web.Request) -> web.Response:
+        entry_id = request.query.get("id", "").strip()
+        compare = request.query.get("compare", "").strip() or None
+        if not entry_id:
+            return web.json_response({"error": "Missing id query parameter."}, status=400)
+        try:
+            detail = await asyncio.to_thread(get_entry_detail, ContextLibrary(), entry_id, compare)
+            return web.json_response(detail)
+        except KeyError as e:
+            return web.json_response({"error": str(e)}, status=404)
+        except ValueError as e:
+            return web.json_response({"error": str(e)}, status=400)
+
+    async def handle_estimate(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "Invalid JSON body."}, status=400)
+        params = _parse_upgrade_payload(body)
+        plan = await upgrade_entries(ContextLibrary(), dry_run=True, **params)
+        return web.json_response(plan)
+
+    async def handle_upgrade(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "Invalid JSON body."}, status=400)
+        params = _parse_upgrade_payload(body)
+        try:
+            snap = await jobs.start(**params)
+            return web.json_response(snap, status=202)
+        except RuntimeError as e:
+            return web.json_response({"error": str(e), "job": jobs.snapshot()}, status=409)
+
+    async def handle_job(_request: web.Request) -> web.Response:
+        return web.json_response(jobs.snapshot())
+
+    async def handle_job_cancel(_request: web.Request) -> web.Response:
+        return web.json_response(await jobs.cancel())
+
+    async def handle_bundle_download(request: web.Request) -> web.StreamResponse:
+        filename = request.match_info.get("filename", "")
+        if Path(filename).name != filename or not filename.endswith(".xml") or "/" in filename or "\\" in filename:
+            return web.json_response({"error": "Invalid bundle filename."}, status=400)
+        bundles_dir = (Path(config.ARTIFACTS_DIR) / "bundles").resolve()
+        target = (bundles_dir / filename).resolve()
+        if not target.is_relative_to(bundles_dir) or not target.is_file():
+            return web.json_response({"error": "Bundle not found."}, status=404)
+        return web.FileResponse(path=target)
+
+    async def on_cleanup(_app: web.Application) -> None:
+        if jobs.is_running():
+            await jobs.cancel()
+        await close_session()
+
+    app.on_cleanup.append(on_cleanup)
+    app.router.add_get("/", handle_index)
+    app.router.add_get("/explorer", handle_explorer)
+    app.router.add_get("/api/health", handle_health)
+    app.router.add_get("/api/inventory", handle_inventory)
+    app.router.add_get("/api/entry", handle_entry)
+    app.router.add_post("/api/estimate", handle_estimate)
+    app.router.add_post("/api/upgrade", handle_upgrade)
+    app.router.add_get("/api/job", handle_job)
+    app.router.add_post("/api/job/cancel", handle_job_cancel)
+    app.router.add_get("/api/bundles/{filename}", handle_bundle_download)
+    return app
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+    load_dotenv(str(config.SECRETS_DIR / ".env"))
+    parser = argparse.ArgumentParser(description="ONM Local Library & Summary Upgrade Dashboard")
+    parser.add_argument("--host", default=config.LIBRARY_DASHBOARD_HOST, help="Bind host (default: 127.0.0.1)")
+    parser.add_argument("--port", type=int, default=config.LIBRARY_DASHBOARD_PORT, help="Bind port (default: 8765)")
+    parser.add_argument("--open", action="store_true", help="Open the dashboard in the default browser.")
+    args = parser.parse_args()
+
+    url = f"http://{args.host}:{args.port}/"
+    app = create_app()
+    if args.open:
+        async def _open_browser(_app: web.Application) -> None:
+            await asyncio.to_thread(webbrowser.open, url)
+        app.on_startup.append(_open_browser)
+
+    logger.info(f"Starting ONM Library Dashboard at {url}")
+    web.run_app(app, host=args.host, port=args.port, print=None)
+
+
+if __name__ == "__main__":
+    main()
