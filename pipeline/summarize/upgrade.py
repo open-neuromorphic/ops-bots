@@ -8,6 +8,7 @@ import config
 from context_engine.library_index import ContextLibrary
 from models.library import LibraryEntry
 from pipeline.summarize.transcript import (
+    SUMMARY_PROMPT_VERSION,
     _is_summary_stale_fast,
     load_summary_guides,
     summarize_single_entry,
@@ -92,10 +93,10 @@ def estimate_entry_upgrade(
     size_bytes: int,
     target_model: str,
     target_thinking: str,
-    service_tier: str = "flex",
+    service_tier: str = "standard",
     guide_tokens: int = 2500,
 ) -> dict[str, Any]:
-    est_input = max(200, (size_bytes // 4) + guide_tokens + 400)
+    est_input = max(200, (size_bytes // 4) + guide_tokens + 600)
     est_output = _EXPECTED_OUTPUT_TOKENS.get((target_thinking or "medium").lower(), 4000)
     est_cost = estimate_cost_usd(target_model, est_input, est_output, service_tier)
     return {
@@ -105,7 +106,13 @@ def estimate_entry_upgrade(
     }
 
 
-def _compute_roi_score(entry: LibraryEntry, status: str, current_rank: int, target_rank: int) -> int:
+def _compute_roi_score(
+    entry: LibraryEntry,
+    status: str,
+    current_rank: int,
+    target_rank: int,
+    prompt_outdated: bool = False,
+) -> int:
     if entry.source_type == "ec_transcript" or entry.category_tag in ("leadership", "fellows"):
         base = 100
     elif entry.category_tag in ("onr-meeting", "research-reviewers"):
@@ -114,7 +121,7 @@ def _compute_roi_score(entry: LibraryEntry, status: str, current_rank: int, targ
         base = 55
     else:
         base = 30
-    gap_bonus = max(0, target_rank - current_rank)
+    gap_bonus = max(0, target_rank - current_rank) + (10 if prompt_outdated else 0)
     status_bonus = 25 if status in ("missing", "stale") else (15 if status == "upgradeable" else 0)
     return base + gap_bonus + status_bonus
 
@@ -129,7 +136,7 @@ def list_summary_history(entry_id: str) -> list[dict[str, Any]]:
             continue
         try:
             st = p.stat()
-            meta, _ = _parse_frontmatter(p.read_text(encoding="utf-8", errors="ignore")[:1000])
+            meta, _ = _parse_frontmatter(p.read_text(encoding="utf-8", errors="ignore")[:1200])
             snapshots.append({
                 "filename": p.name,
                 "size_bytes": st.st_size,
@@ -137,6 +144,7 @@ def list_summary_history(entry_id: str) -> list[dict[str, Any]]:
                 "model_used": meta.get("model_used"),
                 "date_generated": meta.get("date_generated"),
                 "service_tier": meta.get("service_tier"),
+                "prompt_version": meta.get("prompt_version") or "v1",
             })
         except OSError:
             continue
@@ -174,14 +182,28 @@ def build_library_inventory(lib: ContextLibrary) -> dict[str, Any]:
         target = resolve_target_profile(entry)
         target_rank = model_quality_rank(target["model"], target["thinking_level"]) if target else 0
 
+        has_summary_file = bool(entry.summary_path and Path(entry.summary_path).exists())
+        cur_prompt_ver = entry.summary_prompt_version or ("v1" if has_summary_file and cur_model_id != "bypass" else None)
+        model_behind = target is not None and cur_rank < target_rank
+        prompt_behind = target is not None and cur_prompt_ver is not None and cur_prompt_ver != SUMMARY_PROMPT_VERSION
+        upgrade_reason: str | None = None
+
         if size_bytes < SMALL_BYPASS_BYTES:
             status = "bypass"
-        elif not entry.summary_path or not Path(entry.summary_path).exists():
+        elif not has_summary_file:
             status = "missing"
+            upgrade_reason = "missing"
         elif _is_summary_stale_fast(entry, source_p):
             status = "stale"
-        elif target is not None and cur_rank < target_rank:
+            upgrade_reason = "stale"
+        elif model_behind or prompt_behind:
             status = "upgradeable"
+            if model_behind and prompt_behind:
+                upgrade_reason = "model+prompt"
+            elif model_behind:
+                upgrade_reason = "model"
+            else:
+                upgrade_reason = "prompt"
         else:
             status = "current"
 
@@ -203,7 +225,7 @@ def build_library_inventory(lib: ContextLibrary) -> dict[str, Any]:
             guide_tokens=guide_tokens,
         )
         history = list_summary_history(entry.id)
-        roi_score = _compute_roi_score(entry, status, cur_rank, target_rank)
+        roi_score = _compute_roi_score(entry, status, cur_rank, target_rank, prompt_outdated=prompt_behind)
 
         items.append({
             "id": entry.id,
@@ -215,11 +237,14 @@ def build_library_inventory(lib: ContextLibrary) -> dict[str, Any]:
             "size_bytes": size_bytes,
             "est_source_tokens": max(1, size_bytes // 4),
             "status": status,
+            "upgrade_reason": upgrade_reason,
             "summary_date": entry.summary_date,
             "summary_model": entry.summary_model,
             "summary_model_id": cur_model_id,
             "summary_thinking_level": cur_thinking,
             "summary_service_tier": cur_tier,
+            "summary_prompt_version": cur_prompt_ver,
+            "target_prompt_version": SUMMARY_PROMPT_VERSION,
             "summary_cost_usd": entry.summary_cost_usd,
             "current_rank": cur_rank,
             "target_model": eff_target["model"],
@@ -247,6 +272,8 @@ def build_library_inventory(lib: ContextLibrary) -> dict[str, Any]:
         "items": items,
         "upgrade_models": UPGRADE_MODEL_CATALOG,
         "pricing": pricing_table,
+        "guide_tokens": guide_tokens,
+        "prompt_version": SUMMARY_PROMPT_VERSION,
     }
 
 
@@ -286,7 +313,7 @@ def get_entry_detail(
                 previous_summary = cand.read_text(encoding="utf-8", errors="ignore")
                 selected_history = target_file
 
-    _, cur_body = _parse_frontmatter(current_summary)
+    cur_meta, cur_body = _parse_frontmatter(current_summary)
     _, prev_body = _parse_frontmatter(previous_summary)
 
     diff_text = ""
@@ -309,6 +336,7 @@ def get_entry_detail(
         "summary_model_id": entry.summary_model_id or parsed_id,
         "summary_thinking_level": entry.summary_thinking_level or parsed_think,
         "summary_service_tier": entry.summary_service_tier or parsed_tier,
+        "summary_prompt_version": entry.summary_prompt_version or cur_meta.get("prompt_version") or "v1",
         "source_size_bytes": source_size,
         "current_summary": current_summary,
         "current_summary_body": cur_body,
@@ -338,9 +366,9 @@ async def upgrade_entries(
     monthly_remaining = float(usage_before["upgrade_budget_remaining_usd"])
     effective_cap = monthly_remaining if max_budget_usd is None else min(monthly_remaining, float(max_budget_usd))
     guide_tokens = await asyncio.to_thread(_estimate_guide_tokens)
-    ec_guide_text, non_ec_guide_text = (None, None)
+    ec_guide_text, non_ec_guide_text, ec_threads_block = (None, None, None)
     if not dry_run:
-        ec_guide_text, non_ec_guide_text = await load_summary_guides()
+        ec_guide_text, non_ec_guide_text, ec_threads_block = await load_summary_guides()
 
     results: list[dict[str, Any]] = []
     spent_usd = 0.0
@@ -408,6 +436,7 @@ async def upgrade_entries(
                 bypass_small=bypass_small,
                 ec_guide_text=ec_guide_text,
                 non_ec_guide_text=non_ec_guide_text,
+                ec_threads_block=ec_threads_block,
                 guides_loaded=True,
             )
             spent_usd += float(meta["cost_usd"])
@@ -418,9 +447,12 @@ async def upgrade_entries(
                 **meta,
             })
         except GeminiAPIError as e:
-            stopped_reason = f"gemini_api_error: {e}"
-            results.append({"entry_id": eid, "status": "failed", "error": str(e)})
-            if e.status in (401, 403, 429):
+            err_detail = str(e)
+            if e.status == 503 and chosen_tier == "flex":
+                err_detail += " — Flex capacity temporarily unavailable; retry off-peak or switch Tier to 'standard'."
+            stopped_reason = f"gemini_api_error: {err_detail}"
+            results.append({"entry_id": eid, "status": "failed", "error": err_detail})
+            if e.status in (401, 403, 429) or (e.status == 503 and chosen_tier == "flex"):
                 break
         except Exception as e:
             logger.exception(f"Failed upgrading {eid}: {e}")

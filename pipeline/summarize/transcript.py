@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field
 
 import config
 from context_engine.library_index import ContextLibrary
-from models.meta import EntityEntry, atomic_write_text, load_entity_glossary
+from models.meta import EntityEntry, atomic_write_text, load_entity_glossary, load_threads_ledger
 from services.cache import hash_of, is_summary_stale
 from services.llm import LLMRequest, TaskType, route_with_retry
 from services.llm_usage import parse_model_info
@@ -18,10 +18,12 @@ from utils.template import render_template
 
 logger = logging.getLogger(__name__)
 
+SUMMARY_PROMPT_VERSION = "v2"
+
 
 class TranscriptSummaryResponse(BaseModel):
     markdown_summary: str = Field(
-        description="The factual, objective Markdown summary containing decisions, blockers, friction points/events, and thread deltas."
+        description="Dense, evidence-grounded Markdown summary following the requested section structure."
     )
 
 
@@ -77,6 +79,18 @@ def _build_sanitized_glossary_guide() -> str | None:
                 "role": v.role,
             }
     return "Entity Glossary (aliases for speaker disambiguation):\n" + json.dumps(sanitized, indent=2)
+
+
+def _build_ec_threads_block() -> str | None:
+    ledger = load_threads_ledger(Path(config.META_DIR) / "threads_ledger.json")
+    if not ledger:
+        return None
+    lines = [
+        f"- `{tid}` ({t.status}): {t.title}" + (f" — {t.summary[:160]}" if t.summary else "")
+        for tid, t in sorted(ledger.items())
+        if t.status in ("active", "paused")
+    ]
+    return "\n".join(lines) if lines else None
 
 
 def _select_summary_candidates(
@@ -175,7 +189,7 @@ def count_stale_summaries(
     return len(stale), llm_needed
 
 
-async def load_summary_guides() -> tuple[str | None, str | None]:
+async def load_summary_guides() -> tuple[str | None, str | None, str | None]:
     guide_path = Path(config.META_DIR) / "guide_context.md"
     ec_guide_text = (
         (await asyncio.to_thread(guide_path.read_text, encoding="utf-8")).strip()
@@ -183,7 +197,8 @@ async def load_summary_guides() -> tuple[str | None, str | None]:
         else None
     )
     non_ec_guide_text = await asyncio.to_thread(_build_sanitized_glossary_guide)
-    return ec_guide_text, non_ec_guide_text
+    ec_threads_block = await asyncio.to_thread(_build_ec_threads_block)
+    return ec_guide_text, non_ec_guide_text, ec_threads_block
 
 
 async def summarize_single_entry(
@@ -198,6 +213,7 @@ async def summarize_single_entry(
     bypass_small: bool = True,
     ec_guide_text: str | None = None,
     non_ec_guide_text: str | None = None,
+    ec_threads_block: str | None = None,
     guides_loaded: bool = False,
 ) -> tuple[Path, dict[str, Any]]:
     source_p = Path(entry.source_path)
@@ -205,7 +221,7 @@ async def summarize_single_entry(
         raise FileNotFoundError(f"Source file missing for {entry.id}: {source_p}")
 
     if not guides_loaded:
-        ec_guide_text, non_ec_guide_text = await load_summary_guides()
+        ec_guide_text, non_ec_guide_text, ec_threads_block = await load_summary_guides()
 
     summaries_dir = Path(config.SUMMARIES_DIR)
     summaries_dir.mkdir(parents=True, exist_ok=True)
@@ -218,6 +234,7 @@ async def summarize_single_entry(
     in_tok: int | None = None
     out_tok: int | None = None
     cost_usd: float | None = None
+    prompt_ver: str | None = None
 
     if bypass_small and source_bytes < 5000:
         logger.info(f"  -> Bypassing LLM (Size: {source_bytes} bytes). Using raw logs.")
@@ -232,18 +249,23 @@ async def summarize_single_entry(
                 f"```text\n{source_text.strip()}\n```\n"
             )
     else:
+        is_ec = entry.audience_tier == "ec"
         is_discord = entry.source_type == "discord_history"
-        guide_for_entry = ec_guide_text if entry.audience_tier == "ec" else non_ec_guide_text
+        guide_for_entry = ec_guide_text if is_ec else non_ec_guide_text
+        threads_for_entry = ec_threads_block if is_ec else None
         system_prompt = render_template(
             "prompts/transcript_summary.j2",
             is_discord=is_discord,
+            source_type=entry.source_type,
+            category_tag=entry.category_tag,
             confidentiality_note=entry.confidentiality_note,
             guide_text=guide_for_entry,
+            threads_block=threads_for_entry,
         )
 
         req = LLMRequest(
             task_type=TaskType.STRONG.value,
-            prompt=f"Title: {entry.title}\nDate: {entry.date}\n\n{source_text}",
+            prompt=f"Title: {entry.title}\nDate: {entry.date}\nCategory: {entry.category_tag}\n\n{source_text}",
             system=system_prompt,
             response_schema=TranscriptSummaryResponse.model_json_schema(),
             thinking_level=thinking_level,
@@ -255,6 +277,7 @@ async def summarize_single_entry(
 
         response = await route_with_retry(req)
         used_llm = True
+        prompt_ver = SUMMARY_PROMPT_VERSION
         model_used = response.model_used
 
         raw_in = getattr(response, "input_tokens", None)
@@ -287,8 +310,10 @@ async def summarize_single_entry(
     ]
     if eff_thinking:
         fm_lines.append(f"thinking_level: {eff_thinking}")
+    fm_lines.append(f"service_tier: {eff_tier}")
+    if prompt_ver:
+        fm_lines.append(f"prompt_version: {prompt_ver}")
     fm_lines.extend([
-        f"service_tier: {eff_tier}",
         f"source_id: {entry.id}",
         f"source_date: {entry.date}",
         f"audience_tier: {entry.audience_tier}",
@@ -323,6 +348,7 @@ async def summarize_single_entry(
         summary_model_id=model_id,
         summary_thinking_level=eff_thinking,
         summary_service_tier=eff_tier,
+        summary_prompt_version=prompt_ver,
         summary_input_tokens=in_tok,
         summary_output_tokens=out_tok,
         summary_cost_usd=cost_usd,
@@ -336,6 +362,7 @@ async def summarize_single_entry(
         "model_id": model_id,
         "thinking_level": eff_thinking,
         "service_tier": eff_tier,
+        "prompt_version": prompt_ver,
         "input_tokens": in_tok or 0,
         "output_tokens": out_tok or 0,
         "cost_usd": cost_usd or 0.0,
@@ -365,7 +392,7 @@ async def summarize_stale_transcripts(
     if not stale_entries:
         return 0
 
-    ec_guide_text, non_ec_guide_text = await load_summary_guides()
+    ec_guide_text, non_ec_guide_text, ec_threads_block = await load_summary_guides()
 
     summarized_count = 0
     llm_calls = 0
@@ -394,6 +421,7 @@ async def summarize_stale_transcripts(
             archive_previous=True,
             ec_guide_text=ec_guide_text,
             non_ec_guide_text=non_ec_guide_text,
+            ec_threads_block=ec_threads_block,
             guides_loaded=True,
         )
         if meta["used_llm"]:

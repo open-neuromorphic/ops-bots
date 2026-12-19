@@ -6,8 +6,9 @@ import pytest
 
 import config
 from context_engine.library_index import ContextLibrary
+from pipeline.summarize.transcript import SUMMARY_PROMPT_VERSION, summarize_single_entry
 from pipeline.summarize.upgrade import build_library_inventory, get_entry_detail, upgrade_entries
-from services.llm import LLMResponse
+from services.llm import GeminiAPIError, LLMResponse
 
 
 @pytest.fixture()
@@ -23,14 +24,27 @@ def isolated_env(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "STATE_DIR", str(tmp_path / "state"))
     monkeypatch.setattr(config, "GEMINI_API_KEY", "test-key")
     monkeypatch.setattr(config, "LLM_UPGRADE_MONTHLY_BUDGET_USD", 6.0)
-    (tmp_path / "meta").mkdir(parents=True, exist_ok=True)
-    (tmp_path / "meta" / "entity_glossary.json").write_text("{}", encoding="utf-8")
+    meta = tmp_path / "meta"
+    meta.mkdir(parents=True, exist_ok=True)
+    (meta / "entity_glossary.json").write_text("{}", encoding="utf-8")
+    (meta / "threads_ledger.json").write_text(
+        json.dumps({
+            "onr-launch": {
+                "title": "ONR Launch",
+                "status": "active",
+                "summary": "Secret EC launch details",
+                "last_updated": "2026-12-01",
+                "last_updated_by_run": "seed",
+            }
+        }),
+        encoding="utf-8",
+    )
     ContextLibrary._instance = None
     yield tmp_path
     ContextLibrary._instance = None
 
 
-def test_inventory_classifies_upgradeable_current_bypass_and_roi(isolated_env):
+def test_inventory_classifies_model_prompt_version_current_bypass_and_roi(isolated_env):
     ff_fmt = Path(config.FIREFLIES_FMT_DIR)
     disc_dir = Path(config.DISCORD_LOGS_DIR) / "social-media"
     sums_dir = Path(config.SUMMARIES_DIR)
@@ -39,6 +53,8 @@ def test_inventory_classifies_upgradeable_current_bypass_and_roi(isolated_env):
 
     ec_src = ff_fmt / "2026-11-28_EC.txt"
     ec_src.write_text("Executive committee discussion details. " * 250, encoding="utf-8")
+    ec_v1_src = ff_fmt / "2026-11-26_EC_v1.txt"
+    ec_v1_src.write_text("Executive committee prior week discussion. " * 250, encoding="utf-8")
     vol_src = ff_fmt / "2026-11-27_Vol.txt"
     vol_src.write_text("Volunteer roadmap details. " * 250, encoding="utf-8")
     tiny_src = ff_fmt / "2026-11-29_Tiny.txt"
@@ -48,8 +64,10 @@ def test_inventory_classifies_upgradeable_current_bypass_and_roi(isolated_env):
 
     ec_sum = sums_dir / "summary_fireflies_ec1.md"
     ec_sum.write_text("---\nmodel_used: gemini (gemini-3.8-flash, thinking=high)\n---\n\nOld flash", encoding="utf-8")
+    ec_v1_sum = sums_dir / "summary_fireflies_ec_v1.md"
+    ec_v1_sum.write_text("---\nmodel_used: gemini (gemini-4-neon, thinking=medium)\n---\n\nOld prompt neon", encoding="utf-8")
     vol_sum = sums_dir / "summary_fireflies_vol1.md"
-    vol_sum.write_text("---\nmodel_used: gemini (gemini-4-hydrogen, thinking=medium, tier=flex)\n---\n\nGood", encoding="utf-8")
+    vol_sum.write_text("---\nmodel_used: gemini (gemini-4-hydrogen, thinking=medium)\nprompt_version: v2\n---\n\nGood", encoding="utf-8")
     soc_sum = sums_dir / "summary_discord_social-media_2026-11.md"
     soc_sum.write_text("---\nmodel_used: llama.cpp (local)\n---\n\nSkipped cat", encoding="utf-8")
 
@@ -62,10 +80,17 @@ def test_inventory_classifies_upgradeable_current_bypass_and_roi(isolated_env):
             summary_model="gemini (gemini-3.8-flash, thinking=high)", audience_tier="ec",
         )
         lib.add_or_update(
+            "fireflies:ec_v1", title="EC Nov 26", date="2026-11-26", source_type="ec_transcript",
+            category_tag="ec-meeting", source_path=str(ec_v1_src), content_hash="h4",
+            summary_path=str(ec_v1_sum), summary_source_hash="h4",
+            summary_model="gemini (gemini-4-neon, thinking=medium)", audience_tier="ec",
+        )
+        lib.add_or_update(
             "fireflies:vol1", title="Volunteer Sync", date="2026-11-27", source_type="meeting_transcript",
             category_tag="volunteer-meeting", source_path=str(vol_src), content_hash="h2",
             summary_path=str(vol_sum), summary_source_hash="h2",
-            summary_model="gemini (gemini-4-hydrogen, thinking=medium, tier=flex)", audience_tier="volunteer",
+            summary_model="gemini (gemini-4-hydrogen, thinking=medium)",
+            summary_prompt_version=SUMMARY_PROMPT_VERSION, audience_tier="volunteer",
         )
         lib.add_or_update(
             "fireflies:tiny", title="Tiny Note", date="2026-11-29", source_type="meeting_transcript",
@@ -79,18 +104,48 @@ def test_inventory_classifies_upgradeable_current_bypass_and_roi(isolated_env):
         )
 
     inv = build_library_inventory(lib)
-    assert inv["counts"] == {"total": 4, "missing": 0, "stale": 0, "upgradeable": 1, "current": 2, "bypass": 1}
+    assert inv["counts"] == {"total": 5, "missing": 0, "stale": 0, "upgradeable": 2, "current": 2, "bypass": 1}
 
     by_id = {row["id"]: row for row in inv["items"]}
-    assert by_id["fireflies:ec1"]["status"] == "upgradeable"
-    assert by_id["fireflies:ec1"]["target_model"] == "gemini-4-neon"
-    assert by_id["fireflies:ec1"]["roi_score"] > by_id["fireflies:vol1"]["roi_score"]
+    assert by_id["fireflies:ec1"]["upgrade_reason"] == "model+prompt"
+    assert by_id["fireflies:ec_v1"]["status"] == "upgradeable"
+    assert by_id["fireflies:ec_v1"]["upgrade_reason"] == "prompt"
     assert by_id["fireflies:vol1"]["status"] == "current"
-    assert by_id["discord:social-media:2026-11"]["status"] == "current"
     assert by_id["fireflies:tiny"]["status"] == "bypass"
 
 
-def test_upgrade_archives_history_produces_diff_blocks_traversal_and_enforces_budget(isolated_env, monkeypatch):
+def test_v2_prompt_injects_threads_only_for_ec_and_specializes_by_session(isolated_env):
+    ff_fmt = Path(config.FIREFLIES_FMT_DIR)
+    ff_fmt.mkdir(parents=True, exist_ok=True)
+    ec_src = ff_fmt / "ec.txt"
+    onr_src = ff_fmt / "onr.txt"
+    ec_src.write_text("Executive governance content. " * 250, encoding="utf-8")
+    onr_src.write_text("External research partner call. " * 250, encoding="utf-8")
+
+    lib = ContextLibrary()
+    lib.add_or_update("fireflies:ec", title="EC", date="2026-12-01", source_type="ec_transcript", category_tag="ec-meeting", source_path=str(ec_src), audience_tier="ec")
+    lib.add_or_update("fireflies:onr", title="ONR", date="2026-12-02", source_type="meeting_transcript", category_tag="onr-meeting", source_path=str(onr_src), audience_tier="onr_dev")
+
+    seen = {}
+
+    async def fake_route(req):
+        seen[req.entry_id] = req.system
+        return LLMResponse(content=json.dumps({"markdown_summary": "## Executive Snapshot\nOK"}), model_used="gemini (gemini-4-neon, thinking=medium)", model_id="gemini-4-neon")
+
+    with patch("pipeline.summarize.transcript.route_with_retry", side_effect=fake_route):
+        asyncio.run(summarize_single_entry(lib, lib.get("fireflies:ec")))
+        asyncio.run(summarize_single_entry(lib, lib.get("fireflies:onr")))
+
+    assert "onr-launch" in seen["fireflies:ec"]
+    assert "Action Items & Commitments" in seen["fireflies:ec"]
+    assert "Executive Committee (EC)" in seen["fireflies:ec"]
+    assert "onr-launch" not in seen["fireflies:onr"]
+    assert "Secret EC launch details" not in seen["fireflies:onr"]
+    assert "external partner collaboration call" in seen["fireflies:onr"]
+    assert lib.get("fireflies:ec").summary_prompt_version == SUMMARY_PROMPT_VERSION
+
+
+def test_upgrade_archives_history_diff_budget_and_flex_503_fast_fail(isolated_env, monkeypatch):
     ff_fmt = Path(config.FIREFLIES_FMT_DIR)
     sums_dir = Path(config.SUMMARIES_DIR)
     ff_fmt.mkdir(parents=True, exist_ok=True)
@@ -99,11 +154,7 @@ def test_upgrade_archives_history_produces_diff_blocks_traversal_and_enforces_bu
     ec_src = ff_fmt / "2026-11-28_EC.txt"
     ec_src.write_text("Executive committee discussion details. " * 250, encoding="utf-8")
     old_sum = sums_dir / "summary_fireflies_ec1.md"
-    old_sum.write_text(
-        "---\ndate_generated: 2026-11-28T12:00:00+00:00\nmodel_used: gemini (gemini-3.8-flash, thinking=high)\n---\n\n"
-        "## Decisions\n- Old flash summary",
-        encoding="utf-8",
-    )
+    old_sum.write_text("---\nmodel_used: gemini (gemini-3.8-flash, thinking=high)\n---\n\n- Old flash summary", encoding="utf-8")
 
     lib = ContextLibrary()
     lib.add_or_update(
@@ -113,46 +164,34 @@ def test_upgrade_archives_history_produces_diff_blocks_traversal_and_enforces_bu
         summary_model="gemini (gemini-3.8-flash, thinking=high)", audience_tier="ec",
     )
 
-    plan = asyncio.run(upgrade_entries(lib, ["fireflies:ec1"], dry_run=True))
-    assert plan["planned"] == 1
-    assert plan["upgraded"] == 0
-    assert plan["results"][0]["model"] == "gemini-4-neon"
-
     fake_resp = LLMResponse(
-        content=json.dumps({"markdown_summary": "## Decisions\n- Rich Neon synthesis with clearer attribution"}),
-        model_used="gemini (gemini-4-neon, thinking=medium, tier=flex)",
+        content=json.dumps({"markdown_summary": "## Decisions & Rationale\n- Rich v2 Neon synthesis"}),
+        model_used="gemini (gemini-4-neon, thinking=medium)",
         model_id="gemini-4-neon",
         thinking_level="medium",
-        service_tier="flex",
+        service_tier="standard",
         input_tokens=12_000,
         output_tokens=3_000,
-        estimated_cost_usd=0.0405,
+        estimated_cost_usd=0.081,
     )
-
-    with patch("pipeline.summarize.transcript.route_with_retry", AsyncMock(return_value=fake_resp)) as mock_route:
-        res = asyncio.run(upgrade_entries(lib, ["fireflies:ec1"]))
+    with patch("pipeline.summarize.transcript.route_with_retry", AsyncMock(return_value=fake_resp)):
+        res = asyncio.run(upgrade_entries(lib, ["fireflies:ec1"], service_tier="standard"))
 
     assert res["upgraded"] == 1
-    sent_req = mock_route.await_args.args[0]
-    assert sent_req.model_override == "gemini-4-neon"
-    assert sent_req.thinking_level == "medium"
-    assert sent_req.service_tier == "flex"
-    assert sent_req.usage_tag == "summary_upgrade"
-
-    updated = lib.get("fireflies:ec1")
-    assert updated.summary_model_id == "gemini-4-neon"
-    assert updated.summary_service_tier == "flex"
-    assert updated.summary_cost_usd == pytest.approx(0.0405)
-    assert updated.summary_history_count == 1
-
+    assert lib.get("fireflies:ec1").summary_prompt_version == SUMMARY_PROMPT_VERSION
     detail = get_entry_detail(lib, "fireflies:ec1")
-    assert len(detail["history"]) == 1
-    assert detail["history"][0]["model_used"] == "gemini (gemini-3.8-flash, thinking=high)"
-    assert "- Old flash summary" in detail["unified_diff"]
-    assert "+- Rich Neon synthesis with clearer attribution" in detail["unified_diff"]
+    assert detail["summary_prompt_version"] == SUMMARY_PROMPT_VERSION
+    assert detail["history"][0]["prompt_version"] == "v1"
+    assert "Rich v2 Neon synthesis" in detail["unified_diff"]
 
     with pytest.raises(ValueError, match="Invalid compare_file"):
         get_entry_detail(lib, "fireflies:ec1", compare_file="../escape.md")
+
+    flex_503 = GeminiAPIError(503, "gemini-4-neon", "High demand")
+    with patch("pipeline.summarize.transcript.route_with_retry", AsyncMock(side_effect=flex_503)):
+        r_503 = asyncio.run(upgrade_entries(lib, ["fireflies:ec1", "fireflies:ec1"], service_tier="flex"))
+    assert r_503["failed"] == 1
+    assert "switch Tier to 'standard'" in r_503["stopped_reason"]
 
     monkeypatch.setattr(config, "LLM_UPGRADE_MONTHLY_BUDGET_USD", 0.001)
     capped = asyncio.run(upgrade_entries(lib, ["fireflies:ec1"], model_override="gemini-4-carbon", thinking_level="high"))

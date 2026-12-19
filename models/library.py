@@ -31,6 +31,7 @@ class LibraryEntry(BaseModel):
     summary_model_id: Optional[str] = None
     summary_thinking_level: Optional[str] = None
     summary_service_tier: Optional[str] = None
+    summary_prompt_version: Optional[str] = None
     summary_input_tokens: Optional[int] = None
     summary_output_tokens: Optional[int] = None
     summary_cost_usd: Optional[float] = None
