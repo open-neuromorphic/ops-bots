@@ -1,6 +1,8 @@
 import asyncio
 import logging
+import os
 import sqlite3
+import tempfile
 import threading
 from contextlib import closing
 from pathlib import Path
@@ -53,8 +55,18 @@ class TypedStateStore(Generic[T]):
         return await asyncio.to_thread(self.get, key)
 
     def put(self, key: str, obj: T) -> None:
-        file_path = self._get_dir() / self._get_filename(key)
-        file_path.write_text(obj.model_dump_json(indent=2), encoding="utf-8")
+        target_dir = self._get_dir()
+        file_path = target_dir / self._get_filename(key)
+        payload = obj.model_dump_json(indent=2)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{file_path.name}.", suffix=".tmp", dir=str(target_dir))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(payload)
+            os.replace(tmp_name, file_path)
+        except Exception:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+            raise
 
     async def put_async(self, key: str, obj: T) -> None:
         await asyncio.to_thread(self.put, key, obj)

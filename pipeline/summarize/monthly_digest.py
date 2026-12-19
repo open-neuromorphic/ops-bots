@@ -1,4 +1,3 @@
-import json
 from datetime import datetime, timezone
 from pathlib import Path
 from pydantic import BaseModel, Field
@@ -7,7 +6,12 @@ import logging
 import config
 from context_engine.library_index import ContextLibrary
 from models.library import AudienceTier
-from models.meta import load_threads_ledger
+from models.meta import (
+    ThreadStatus,
+    append_review_proposals,
+    atomic_write_text,
+    load_threads_ledger,
+)
 from pipeline.summarize.format_detect import detect_ec_transcript_format, assign_priority_bucket
 from services.llm import route_with_retry, TaskType
 from models.requests import LLMRequest
@@ -19,7 +23,7 @@ logger = logging.getLogger(__name__)
 
 class ProposedLedgerUpdate(BaseModel):
     thread_id: str
-    status: str
+    status: ThreadStatus = "active"
     date: str
     history_note: str
 
@@ -27,25 +31,22 @@ class ProposedLedgerUpdate(BaseModel):
 class MonthlyDigestResponse(BaseModel):
     markdown_digest: str = Field(
         description="The formatted Markdown digest summarizing decisions, blockers, and events.")
-    proposed_ledger_updates: list[ProposedLedgerUpdate] = Field(default_factory=list,
-                                                                description="Any detected progress or changes relating to active organizational threads.")
+    proposed_ledger_updates: list[ProposedLedgerUpdate] = Field(
+        default_factory=list,
+        description="Any detected progress or changes relating to active organizational threads.",
+    )
 
 
-def _append_to_review_queue(proposed_deltas: list[dict]):
+def _append_to_review_queue(proposed_deltas: list[dict]) -> int:
     if not proposed_deltas:
-        return
+        return 0
     queue_path = Path(config.META_DIR) / "pending_review.json"
-    queue = []
-    if queue_path.exists():
-        try:
-            raw = queue_path.read_text(encoding="utf-8").strip()
-            if raw:
-                queue = json.loads(raw)
-        except Exception as e:
-            logger.warning(f"Could not load review queue: {e}")
-    queue.extend(proposed_deltas)
-    queue_path.write_text(json.dumps(queue, indent=2), encoding="utf-8")
-    logger.info(f"Added {len(proposed_deltas)} proposed ledger updates to pending_review.json")
+    added = append_review_proposals(queue_path, proposed_deltas)
+    logger.info(
+        f"Added {added} proposed ledger update(s) to pending_review.json "
+        f"({len(proposed_deltas) - added} duplicate(s) skipped)"
+    )
+    return added
 
 
 async def run_monthly_digest(source_key: str, month: str, lib: ContextLibrary) -> tuple[Path | None, int]:
@@ -112,10 +113,7 @@ async def run_monthly_digest(source_key: str, month: str, lib: ContextLibrary) -
 
     ledger = load_threads_ledger(Path(config.META_DIR) / "threads_ledger.json")
     if ledger:
-        ledger_lines = [
-            f"- `{tid}` ({t.status}): {t.title}"
-            for tid, t in sorted(ledger.items())
-        ]
+        ledger_lines = [f"- `{tid}` ({t.status}): {t.title}" for tid, t in sorted(ledger.items())]
         ledger_block = "Current Active Threads Ledger IDs:\n" + "\n".join(ledger_lines)
         guide_text = (guide_text + "\n\n" + ledger_block).strip() if guide_text else ledger_block
 
@@ -148,13 +146,14 @@ async def run_monthly_digest(source_key: str, month: str, lib: ContextLibrary) -
 
     digest_filename = f"{source_key.replace(':', '_')}_{month}.md"
     digest_path = digests_dir / digest_filename
-    digest_path.write_text(final_content, encoding="utf-8")
+    atomic_write_text(digest_path, final_content)
 
     proposed_deltas = [d.model_dump() for d in digest_response.proposed_ledger_updates]
+    added_count = 0
     if proposed_deltas:
         for delta in proposed_deltas:
             delta["source_run"] = f"digest:{source_key}:{month}"
-        _append_to_review_queue(proposed_deltas)
+        added_count = _append_to_review_queue(proposed_deltas)
 
     digest_entry_id = f"digest:{source_key}:{month}"
     lib.add_or_update(
@@ -164,4 +163,4 @@ async def run_monthly_digest(source_key: str, month: str, lib: ContextLibrary) -
         source_path=str(digest_path), audience_tier=digest_tier
     )
     logger.info(f"Digest created and registered: {digest_path}")
-    return digest_path, len(proposed_deltas)
+    return digest_path, added_count
