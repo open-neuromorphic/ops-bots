@@ -3,14 +3,16 @@ import json
 import logging
 import re
 import time
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Dict, List, Optional
 import aiohttp
 from pydantic import BaseModel
 
 import config
-from models.requests import LLMRequest
+from models.requests import LLMRequest, LLMUsageRecord
 from services.http import get_session
+from services.llm_usage import estimate_cost_usd, record_usage
 
 logger = logging.getLogger(__name__)
 
@@ -27,9 +29,13 @@ class TaskType(Enum):
 class LLMResponse(BaseModel):
     content: str
     model_used: str
+    model_id: str = ""
+    thinking_level: Optional[str] = None
+    service_tier: str = "standard"
     tool_calls: Optional[List[Dict[str, Any]]] = None
     input_tokens: int = 0
     output_tokens: int = 0
+    estimated_cost_usd: float = 0.0
 
 
 class GeminiAPIError(RuntimeError):
@@ -202,7 +208,7 @@ async def _call_gemini(
     if not config.GEMINI_API_KEY:
         raise ValueError("GEMINI_API_KEY is not set.")
 
-    model = model_override or (
+    model = model_override or request.model_override or (
         config.LLM_STRONG_MODEL if request.task_type == TaskType.STRONG.value else config.LLM_FAST_MODEL
     )
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
@@ -238,11 +244,15 @@ async def _call_gemini(
         generation_config["responseSchema"] = _clean_gemini_schema(request.response_schema)
     payload["generationConfig"] = generation_config
 
+    is_flex = request.service_tier == "flex"
+    if is_flex:
+        payload["serviceTier"] = "flex"
+
     headers = {"x-goog-api-key": config.GEMINI_API_KEY}
     session = await get_session()
-    default_total = 90.0 if has_fallback else 240.0
+    default_total = 600.0 if is_flex else (90.0 if has_fallback else 240.0)
     total_timeout = request.timeout_seconds or default_total
-    read_timeout = min(total_timeout, 240.0)
+    read_timeout = min(total_timeout, 600.0 if is_flex else 240.0)
     connect_timeout = min(total_timeout, 15.0)
     timeout = aiohttp.ClientTimeout(
         total=total_timeout,
@@ -262,11 +272,39 @@ async def _call_gemini(
         usage = data.get("usageMetadata") or {}
         in_tok = int(usage.get("promptTokenCount") or 0)
         out_tok = int(usage.get("candidatesTokenCount") or 0) + int(usage.get("thoughtsTokenCount") or 0)
+
+        raw_tier = str(data.get("serviceTier") or request.service_tier or "standard").lower()
+        effective_tier = "standard" if raw_tier in ("", "unspecified") else raw_tier
+        est_cost = estimate_cost_usd(model, in_tok, out_tok, effective_tier)
+
+        tier_suffix = f", tier={effective_tier}" if effective_tier != "standard" else ""
+        model_label = f"gemini ({model}, thinking={effective_thinking.lower()}{tier_suffix})"
+
+        await asyncio.to_thread(
+            record_usage,
+            LLMUsageRecord(
+                timestamp=datetime.now(timezone.utc).isoformat(),
+                model=model,
+                thinking_level=effective_thinking.lower(),
+                service_tier=effective_tier,
+                task_type=request.task_type,
+                usage_tag=request.usage_tag,
+                entry_id=request.entry_id,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                estimated_cost_usd=est_cost,
+            ),
+        )
+
         return LLMResponse(
             content=content,
-            model_used=f"gemini ({model}, thinking={effective_thinking.lower()})",
+            model_used=model_label,
+            model_id=model,
+            thinking_level=effective_thinking.lower(),
+            service_tier=effective_tier,
             input_tokens=in_tok,
             output_tokens=out_tok,
+            estimated_cost_usd=est_cost,
         )
 
 
@@ -358,11 +396,21 @@ async def _call_llama(request: LLMRequest, endpoint: str) -> LLMResponse:
             raise RuntimeError(f"Llama.cpp returned HTTP {resp.status}: {err_text}")
         data = await resp.json()
         content = data["choices"][0]["message"]["content"]
-        return LLMResponse(content=content, model_used="llama.cpp (local)")
+        return LLMResponse(
+            content=content,
+            model_used="llama.cpp (local)",
+            model_id="llama.cpp",
+            service_tier="local",
+        )
 
 
 async def route(request: LLMRequest) -> LLMResponse:
     local_endpoint = config.LLAMA_CPP_ENDPOINT or "http://127.0.0.1:8080"
+
+    if request.model_override:
+        if not config.GEMINI_API_KEY:
+            raise ValueError("GEMINI_API_KEY is required when model_override is specified.")
+        return await _call_gemini(request, model_override=request.model_override, has_fallback=False)
 
     if config.GEMINI_API_KEY and (request.multimodal_data or request.task_type == TaskType.STRONG.value):
         return await _call_gemini_with_fallback(request)
@@ -388,10 +436,16 @@ async def route_with_retry(request: LLMRequest, max_attempts: int = 3) -> LLMRes
         except GeminiAPIError as e:
             if e.status not in _RETRYABLE_STATUSES or attempt == max_attempts - 1:
                 raise e
-            if e.is_daily_quota and all(_model_cooldown_until.get(m, 0.0) > time.monotonic() for m in get_gemini_model_chain(request.task_type)):
-                raise e
+            if e.is_daily_quota:
+                if request.model_override or all(
+                    _model_cooldown_until.get(m, 0.0) > time.monotonic()
+                    for m in get_gemini_model_chain(request.task_type)
+                ):
+                    raise e
             wait_time = min(e.retry_after or (5.0 * (2 ** attempt)), 65.0)
-            logger.warning(f"All Gemini fallback models busy (last HTTP {e.status}). Retrying in {wait_time:.1f}s (Attempt {attempt + 1}/{max_attempts})...")
+            logger.warning(
+                f"Gemini busy (last HTTP {e.status}). Retrying in {wait_time:.1f}s (Attempt {attempt + 1}/{max_attempts})..."
+            )
             await asyncio.sleep(wait_time)
         except ValueError:
             raise

@@ -3,6 +3,7 @@ from typing import Optional, Literal, Dict, Any
 from models.library import AudienceTier
 
 ThinkingLevel = Literal["minimal", "low", "medium", "high", "xhigh"]
+ServiceTier = Literal["standard", "flex"]
 
 
 class ContextBuildRequest(BaseModel):
@@ -33,3 +34,20 @@ class LLMRequest(BaseModel):
     response_schema: Optional[Dict[str, Any]] = None
     thinking_level: Optional[ThinkingLevel] = None
     timeout_seconds: Optional[float] = None
+    model_override: Optional[str] = None
+    service_tier: ServiceTier = "standard"
+    usage_tag: Optional[str] = None
+    entry_id: Optional[str] = None
+
+
+class LLMUsageRecord(BaseModel):
+    timestamp: str
+    model: str
+    thinking_level: Optional[str] = None
+    service_tier: str = "standard"
+    task_type: str = "strong"
+    usage_tag: Optional[str] = None
+    entry_id: Optional[str] = None
+    input_tokens: int = 0
+    output_tokens: int = 0
+    estimated_cost_usd: float = 0.0
