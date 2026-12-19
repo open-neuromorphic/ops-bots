@@ -1,6 +1,7 @@
 from pydantic import BaseModel, field_validator
 from typing import List, Optional, Literal, Dict
 
+
 class ArxivPaper(BaseModel):
     arxiv_id: str
     title: str
@@ -12,6 +13,7 @@ class ArxivPaper(BaseModel):
     license: str
     is_open_license: bool
     submitted_by: str = "auto"
+
 
 class ONRState(BaseModel):
     arxiv_id: str
@@ -31,15 +33,18 @@ class ONRState(BaseModel):
         if v == "active_discussion": return "active"
         return v
 
+
 class ONRDiscussionMessage(BaseModel):
     author: str
     timestamp: str
     content: str
 
+
 class ParticipantIdentity(BaseModel):
     discord_handle: str
     canonical_name: str
     social_links: Dict[str, str]
+
 
 class ONRMetrics(BaseModel):
     flame_count: int
@@ -48,15 +53,19 @@ class ONRMetrics(BaseModel):
     participants_discord_handles: List[str]
     participant_identities: List[ParticipantIdentity] = []
 
+
 class ONRHandoffBundle(BaseModel):
     paper_metadata: dict
     metrics: ONRMetrics
     discussion_log: List[ONRDiscussionMessage]
 
+
 class WeeklyWindow(BaseModel):
     days: int
+    min_age_days: int = 0
     start_utc: str
     end_utc: str
+
 
 class WeeklyTopPaperItem(BaseModel):
     rank: int = 0
@@ -83,6 +92,7 @@ class WeeklyTopPaperItem(BaseModel):
     participant_count: int
     engagement_display: str
 
+
 class WeeklyTopPapersExport(BaseModel):
     schema_version: str = "1.0-debug"
     note: str
@@ -91,6 +101,8 @@ class WeeklyTopPapersExport(BaseModel):
     guild_id: int
     channel_id: int
     channel_name: str
+    discussion_channel_name: Optional[str] = None
+    discussion_duration_hours: int = 168
     total_candidates_in_window: int
     limit: int
     items: List[WeeklyTopPaperItem]

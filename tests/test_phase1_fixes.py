@@ -1,7 +1,7 @@
 import asyncio
 import json
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 import discord
@@ -157,11 +157,13 @@ def test_parse_since_utc_and_bundle_build_with_relative_and_date_since(isolated_
     lib = ContextLibrary()
     req = ContextBuildRequest(profile="full", since="30d", max_tier="ec")
 
+    candidates_since = {(datetime.now(timezone.utc) - timedelta(days=30)).strftime("%Y-%m-%d")}
     with patch("context_engine.builder.search_issues", AsyncMock(return_value=[])), \
          patch("context_engine.sources.github_source.fetch_activity", AsyncMock(return_value=MagicMock(xml_content="<activity />"))) as mock_act:
         bundle_str, _, _ = asyncio.run(build_bundle(req, "@tester", lib))
+    candidates_since.add((datetime.now(timezone.utc) - timedelta(days=30)).strftime("%Y-%m-%d"))
 
-    assert "<since>2026-11-14</since>" in bundle_str
+    assert any(f"<since>{d}</since>" in bundle_str for d in candidates_since)
     mock_act.assert_awaited_once()
     assert mock_act.await_args.kwargs["days_closed"] == 30
 
