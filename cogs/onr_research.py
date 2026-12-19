@@ -24,14 +24,21 @@ from pipeline.onr.orchestrator import (
     run_sync_pipeline,
 )
 from pipeline.onr.scraper import fetch_and_filter_new_papers
-from pipeline.onr.weekly_digest import build_weekly_top_papers_export, ensure_tuesday_video_edition
+from pipeline.onr.weekly_digest import (
+    build_weekly_top_papers_export,
+    ensure_tuesday_video_edition,
+    get_tuesday_cohort_bounds,
+    social_editions_store,
+)
 from services.cache import get as cache_get, put as cache_put
-from utils.checks import _has_permission, require_clearance
+from utils.checks import _has_permission, has_any_clearance, require_clearance, resolve_member
 from utils.discord_utils import channel_matches, report_error, resolve_text_channel, send_report, text_to_file
 
 logger = logging.getLogger(__name__)
 
 ARXIV_ID_REGEX = re.compile(r"^[0-9]{4}\.[0-9]{4,5}(v[0-9]+)?$|^[a-z\-]+(\.[a-zA-Z]+)?/[0-9]{7}(v[0-9]+)?$")
+QA_REVIEW_ROLES = ("ec_admin", "onr_dev", "volunteer_technical")
+_processing_submissions: set[str] = set()
 
 
 def _get_poll_time() -> dt_time:
@@ -44,58 +51,112 @@ def _get_poll_time() -> dt_time:
 
 
 class ManualSubmissionView(discord.ui.View):
-    def __init__(self, cog=None):
+    def __init__(self, cog=None, disabled: bool = False):
         super().__init__(timeout=None)
         self.cog = cog
+        if disabled:
+            for child in self.children:
+                child.disabled = True
+
+    @classmethod
+    def disabled_copy(cls) -> "ManualSubmissionView":
+        """Returns a fresh disabled view so the shared persistent singleton is never mutated."""
+        return cls(disabled=True)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if not has_any_clearance(resolve_member(interaction), *QA_REVIEW_ROLES):
+            await interaction.response.send_message(
+                "❌ Unauthorized: QA paper review requires `ec_admin`, `onr_dev`, or `volunteer_technical` clearance.",
+                ephemeral=True,
+            )
+            return False
+        return True
+
+    def _extract_arxiv_id(self, interaction: discord.Interaction) -> str | None:
+        embeds = getattr(interaction.message, "embeds", None) or []
+        if not embeds:
+            return None
+        footer_text = embeds[0].footer.text if embeds[0].footer else ""
+        if "ArXiv ID:" not in footer_text:
+            return None
+        return footer_text.split("ArXiv ID:")[-1].strip() or None
 
     @discord.ui.button(label="Approve & Post", style=discord.ButtonStyle.green, custom_id="onr_manual_approve")
     async def approve(self, interaction: discord.Interaction, button: discord.ui.Button):
-        embed = interaction.message.embeds[0]
-        footer_text = embed.footer.text if embed.footer else ""
-        if "ArXiv ID:" not in footer_text:
+        arxiv_id = self._extract_arxiv_id(interaction)
+        if not arxiv_id:
             return await interaction.response.send_message("❌ Could not extract ArXiv ID from embed.", ephemeral=True)
-        arxiv_id = footer_text.split("ArXiv ID: ")[-1].strip()
 
-        state = await onr_stats_store.get_async(arxiv_id)
-        if state and state.status != "submitted":
+        if arxiv_id in _processing_submissions:
             return await interaction.response.send_message(
-                f"⚠️ This paper has already been processed (Current status: `{state.status}`).", ephemeral=True
+                f"⏳ Paper `{arxiv_id}` is already being processed by another reviewer.", ephemeral=True
             )
 
-        paper = await onr_papers_store.get_async(arxiv_id)
-        if not paper:
-            return await interaction.response.send_message(
-                "❌ Paper data not found in cache. It may have been purged.", ephemeral=True
-            )
+        _processing_submissions.add(arxiv_id)
+        try:
+            await interaction.response.defer(ephemeral=True)
+            state = await onr_stats_store.get_async(arxiv_id)
+            if state and state.status != "submitted":
+                return await interaction.followup.send(
+                    f"⚠️ This paper has already been processed (Current status: `{state.status}`).", ephemeral=True
+                )
 
-        guild = interaction.guild
-        channel = resolve_text_channel(guild, config.ONR_RESEARCH_CHANNEL)
-        if not channel:
-            return await interaction.response.send_message("❌ Target channel not found.", ephemeral=True)
+            paper = await onr_papers_store.get_async(arxiv_id)
+            if not paper:
+                return await interaction.followup.send(
+                    "❌ Paper data not found in cache. It may have been purged.", ephemeral=True
+                )
 
-        await post_paper_to_channel(channel, paper)
+            channel = resolve_text_channel(interaction.guild, config.ONR_RESEARCH_CHANNEL)
+            if not channel:
+                return await interaction.followup.send("❌ Target channel not found.", ephemeral=True)
 
-        for child in self.children:
-            child.disabled = True
-        await interaction.response.edit_message(
-            content=f"✅ Approved and posted to <#{channel.id}> by {interaction.user.mention}.", view=self
-        )
+            await post_paper_to_channel(channel, paper)
+
+            if interaction.message:
+                await interaction.message.edit(
+                    content=f"✅ Approved and posted to <#{channel.id}> by {interaction.user.mention}.",
+                    view=ManualSubmissionView.disabled_copy(),
+                )
+            await interaction.followup.send(f"✅ Approved `{arxiv_id}` and posted to <#{channel.id}>.", ephemeral=True)
+        except Exception as e:
+            await report_error(interaction, e, f"Failed to approve paper `{arxiv_id}`")
+        finally:
+            _processing_submissions.discard(arxiv_id)
 
     @discord.ui.button(label="Reject", style=discord.ButtonStyle.red, custom_id="onr_manual_reject")
     async def reject(self, interaction: discord.Interaction, button: discord.ui.Button):
-        embed = interaction.message.embeds[0]
-        footer_text = embed.footer.text if embed.footer else ""
-        arxiv_id = footer_text.split("ArXiv ID: ")[-1].strip() if "ArXiv ID:" in footer_text else None
+        arxiv_id = self._extract_arxiv_id(interaction)
+        if arxiv_id and arxiv_id in _processing_submissions:
+            return await interaction.response.send_message(
+                f"⏳ Paper `{arxiv_id}` is already being processed by another reviewer.", ephemeral=True
+            )
 
         if arxiv_id:
-            state = await onr_stats_store.get_async(arxiv_id)
-            if state:
-                state.status = "rejected"
-                await onr_stats_store.put_async(arxiv_id, state)
+            _processing_submissions.add(arxiv_id)
+        try:
+            await interaction.response.defer(ephemeral=True)
+            if arxiv_id:
+                state = await onr_stats_store.get_async(arxiv_id)
+                if state and state.status != "submitted":
+                    return await interaction.followup.send(
+                        f"⚠️ This paper has already been processed (Current status: `{state.status}`).", ephemeral=True
+                    )
+                if state:
+                    state.status = "rejected"
+                    await onr_stats_store.put_async(arxiv_id, state)
 
-        for child in self.children:
-            child.disabled = True
-        await interaction.response.edit_message(content=f"❌ Rejected by {interaction.user.mention}.", view=self)
+            if interaction.message:
+                await interaction.message.edit(
+                    content=f"❌ Rejected by {interaction.user.mention}.",
+                    view=ManualSubmissionView.disabled_copy(),
+                )
+            await interaction.followup.send("❌ Submission rejected.", ephemeral=True)
+        except Exception as e:
+            await report_error(interaction, e, "Failed to reject paper")
+        finally:
+            if arxiv_id:
+                _processing_submissions.discard(arxiv_id)
 
 
 async def submit_arxiv_for_qa(
@@ -202,12 +263,21 @@ class ONRResearchCog(commands.GroupCog, group_name="onr", group_description="ONR
     async def _maybe_queue_weekly_edition(self, now: datetime | None = None):
         tz = ZoneInfo(config.ONR_POLL_TIMEZONE)
         local_now = now.astimezone(tz) if now else datetime.now(tz)
-        if local_now.weekday() != 1:
+        weekday = local_now.weekday()
+        if weekday not in (1, 2, 3):
             return None
+
         guild = self.bot.get_guild(config.DISCORD_GUILD_ID)
         if not guild:
             return None
+
         try:
+            if weekday in (2, 3):
+                _, _, edition_id = get_tuesday_cohort_bounds(reference_dt=local_now)
+                existing = await social_editions_store.get_async(edition_id)
+                if existing is not None:
+                    return None
+                logger.info(f"Tuesday edition {edition_id} missing on weekday={weekday}; running catch-up export.")
             return await ensure_tuesday_video_edition(guild, now=local_now)
         except Exception as e:
             logger.exception(f"Failed to queue Tuesday weekly video edition: {e}")
@@ -220,8 +290,11 @@ class ONRResearchCog(commands.GroupCog, group_name="onr", group_description="ONR
             f"Starting scheduled daily arXiv polling & state machine check "
             f"(Scheduled: {config.ONR_POLL_TIME} {config.ONR_POLL_TIMEZONE})..."
         )
-        await run_sync_pipeline(self.bot)
-        await self._maybe_queue_weekly_edition()
+        try:
+            await run_sync_pipeline(self.bot)
+            await self._maybe_queue_weekly_edition()
+        except Exception as e:
+            logger.exception(f"Unhandled error in poll_arxiv_task: {e}")
 
     @commands.Cog.listener()
     async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent):
@@ -395,20 +468,23 @@ class ONRResearchCog(commands.GroupCog, group_name="onr", group_description="ONR
 
     @app_commands.command(name="debug", description="View the API query URL being used to poll arXiv and current store counts.")
     async def debug(self, interaction: discord.Interaction):
-        encoded_query = urllib.parse.quote(config.ARXIV_CURRENT_QUERY)
-        url = f"{config.ARXIV_BASE_URL}?search_query={encoded_query}&{config.ARXIV_CURRENT_FLAGS}&max_results=50"
+        try:
+            encoded_query = urllib.parse.quote(config.ARXIV_CURRENT_QUERY)
+            url = f"{config.ARXIV_BASE_URL}?search_query={encoded_query}&{config.ARXIV_CURRENT_FLAGS}&max_results=50"
 
-        papers_count = await onr_papers_store.count_async()
-        stats_count = await onr_stats_store.count_async()
+            papers_count = await onr_papers_store.count_async()
+            stats_count = await onr_stats_store.count_async()
 
-        msg = (
-            f"**ONR Listener Debug**\n**API Target URL:**\n`{url}`\n\n**Query Parameters:**\n"
-            f"- `search_query`: `{config.ARXIV_CURRENT_QUERY}`\n- `flags`: `{config.ARXIV_CURRENT_FLAGS}`\n"
-            f"- `max_results`: 50 (Polling)\n\n**SQLite Store State:**\n"
-            f"- Processed Papers (Open & Closed): `{papers_count}`\n- Active/Historical State Trackers: `{stats_count}`\n\n"
-            f"[Click here to view raw XML output]({url})"
-        )
-        await interaction.response.send_message(msg, ephemeral=True)
+            msg = (
+                f"**ONR Listener Debug**\n**API Target URL:**\n`{url}`\n\n**Query Parameters:**\n"
+                f"- `search_query`: `{config.ARXIV_CURRENT_QUERY}`\n- `flags`: `{config.ARXIV_CURRENT_FLAGS}`\n"
+                f"- `max_results`: 50 (Polling)\n\n**SQLite Store State:**\n"
+                f"- Processed Papers (Open & Closed): `{papers_count}`\n- Active/Historical State Trackers: `{stats_count}`\n\n"
+                f"[Click here to view raw XML output]({url})"
+            )
+            await interaction.response.send_message(msg, ephemeral=True)
+        except Exception as e:
+            await report_error(interaction, e, "Failed to inspect ONR debug state")
 
     @app_commands.command(
         name="weekly-json",
@@ -526,17 +602,28 @@ class ONRResearchCog(commands.GroupCog, group_name="onr", group_description="ONR
     @app_commands.command(name="state-list", description="List all active ONR paper states (Admin).")
     @require_clearance("ec_admin", guild_only=True)
     async def state_list(self, interaction: discord.Interaction):
-        active_states = await onr_stats_store.list_by_status_async(["submitted", "proposed", "active"])
-        active_states = [s for s in active_states if s.arxiv_id != "latest_paper"]
+        try:
+            active_states = await onr_stats_store.list_by_status_async(["submitted", "proposed", "active"])
+            active_states = [s for s in active_states if s.arxiv_id != "latest_paper"]
 
-        if not active_states:
-            return await interaction.response.send_message("No active ONR states found.", ephemeral=True)
+            if not active_states:
+                return await interaction.response.send_message("No active ONR states found.", ephemeral=True)
 
-        lines = ["**Active ONR Pipeline States:**"]
-        for s in sorted(active_states, key=lambda x: x.status):
-            lines.append(f"- `{s.arxiv_id}` | Status: **{s.status.upper()}** | 🔥 {s.thumbs_up} | 💬 {s.thread_messages}")
+            lines = [f"**Active ONR Pipeline States ({len(active_states)}):**"]
+            for s in sorted(active_states, key=lambda x: (x.status, x.arxiv_id)):
+                lines.append(f"- `{s.arxiv_id}` | Status: **{s.status.upper()}** | 🔥 {s.thumbs_up} | 💬 {s.thread_messages}")
 
-        await interaction.response.send_message("\n".join(lines), ephemeral=True)
+            body = "\n".join(lines)
+            if len(body) <= 1950:
+                await interaction.response.send_message(body, ephemeral=True)
+            else:
+                await interaction.response.send_message(
+                    f"📋 Active ONR pipeline states ({len(active_states)} total) attached:",
+                    file=text_to_file(body, "onr_active_states.md"),
+                    ephemeral=True,
+                )
+        except Exception as e:
+            await report_error(interaction, e, "Failed to list active ONR states")
 
     @app_commands.command(name="state-rm", description="Remove a paper from the state machine entirely (Admin).")
     @app_commands.describe(arxiv_id="The arXiv ID of the paper to remove")

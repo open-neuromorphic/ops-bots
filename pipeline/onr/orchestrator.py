@@ -159,6 +159,10 @@ async def open_active_thread(
     _opening_papers.add(state.arxiv_id)
 
     try:
+        persisted = await onr_stats_store.get_async(state.arxiv_id)
+        if persisted is not None and persisted.status != "proposed":
+            return
+
         clean_title_str = clean_latex(paper.title)
         thread_name = f"Discussion: {clean_title_str[:50]}"
         opener_line = f"Started by {opener.mention}. " if opener else ""
@@ -292,7 +296,8 @@ async def process_state_machine(channel: discord.TextChannel) -> int:
 
         try:
             msg = await channel.fetch_message(state.message_id)
-        except discord.NotFound:
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException) as e:
+            logger.debug(f"Could not fetch feed message {state.message_id} for {state.arxiv_id}: {e}")
             continue
 
         fires = max(0, next((r.count - (1 if r.me else 0) for r in msg.reactions if str(r.emoji) == "🔥"), 0))
@@ -350,7 +355,7 @@ async def process_state_machine(channel: discord.TextChannel) -> int:
                         await thread.send("⏰ **Time is up!** Logging this discussion for the Research Registry...")
                         await thread.edit(archived=True, locked=True)
 
-                        handoff_path, metrics, discussion_log = compile_handoff_bundle(paper, state, user_msgs)
+                        _, metrics, discussion_log = compile_handoff_bundle(paper, state, user_msgs)
 
                         rev_channel = resolve_text_channel(channel.guild, config.ONR_REVIEWERS_CHANNEL)
                         if rev_channel:
@@ -370,8 +375,11 @@ async def process_state_machine(channel: discord.TextChannel) -> int:
                             )
                         state.status = "completed"
                 except discord.NotFound:
-                    logger.warning(f"Thread {state.thread_id} missing, skipping.")
+                    logger.warning(f"Thread {state.thread_id} missing, marking expired.")
                     state.status = "expired"
+                except (discord.Forbidden, discord.HTTPException) as e:
+                    logger.error(f"Discord error closing thread {state.thread_id} for {state.arxiv_id}: {e}")
+                    continue
 
                 await onr_stats_store.put_async(state.arxiv_id, state)
             elif thumbs_changed:

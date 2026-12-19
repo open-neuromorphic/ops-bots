@@ -26,6 +26,7 @@ class PlatformPublishState(BaseModel):
     rendered_mp4_path: Optional[str] = None
     stills_dir: Optional[str] = None
     caption_text: Optional[str] = None
+    review_message_id: Optional[int] = None
     external_asset_urn: Optional[str] = None
     external_post_url: Optional[str] = None
     error_message: Optional[str] = None

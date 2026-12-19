@@ -127,12 +127,10 @@ def test_approve_button_rbac_publishes_and_blocks_double_publish(tmp_path, monke
 
     btn = SocialReviewButton("approve", "2026-12-15", "linkedin", "Approve", discord.ButtonStyle.success)
 
-    # Unauthorized member blocked
     unauth = _make_interaction(is_admin=False)
     assert asyncio.run(btn.interaction_check(unauth)) is False
     unauth.response.send_message.assert_awaited_once()
 
-    # Authorized approval publishes once
     admin_inter = _make_interaction(is_admin=True)
     with patch(
         "cogs.social_publishing.publish_linkedin_video",
@@ -147,7 +145,6 @@ def test_approve_button_rbac_publishes_and_blocks_double_publish(tmp_path, monke
         assert updated.platforms["linkedin"].external_asset_urn == "urn:li:video:v1"
         assert mock_pub.await_count == 1
 
-        # Second click blocked without republishing
         admin_inter_2 = _make_interaction(is_admin=True)
         asyncio.run(btn.callback(admin_inter_2))
         assert mock_pub.await_count == 1
@@ -168,14 +165,12 @@ def test_approve_unconfigured_edit_modal_and_reject_flow(tmp_path, monkeypatch):
     )
     social_editions_store.put("2026-12-15", ed)
 
-    # Unconfigured LinkedIn keeps state pending_approval
     inter = _make_interaction(is_admin=True)
     approve_btn = SocialReviewButton("approve", "2026-12-15", "linkedin", "Approve", discord.ButtonStyle.success)
     asyncio.run(approve_btn.callback(inter))
     assert social_editions_store.get("2026-12-15").platforms["linkedin"].status == "pending_approval"
     assert "not configured" in inter.followup.send.await_args.args[0].lower()
 
-    # EditCaptionModal persists new caption
     async def _run_modal():
         modal = EditCaptionModal("2026-12-15", "linkedin", "Old caption", inter.message)
         modal.caption_input._value = "Polished LinkedIn caption"
@@ -185,7 +180,6 @@ def test_approve_unconfigured_edit_modal_and_reject_flow(tmp_path, monkeypatch):
     asyncio.run(_run_modal())
     assert social_editions_store.get("2026-12-15").platforms["linkedin"].caption_text == "Polished LinkedIn caption"
 
-    # Reject marks platform rejected & edition skipped
     reject_btn = SocialReviewButton("reject", "2026-12-15", "linkedin", "Reject", discord.ButtonStyle.danger)
     rej_inter = _make_interaction(is_admin=True)
     asyncio.run(reject_btn.callback(rej_inter))
@@ -194,7 +188,9 @@ def test_approve_unconfigured_edit_modal_and_reject_flow(tmp_path, monkeypatch):
     assert final.overall_status == "skipped"
 
 
-def test_onr_research_tuesday_hook_only_queues_on_tuesday(monkeypatch):
+def test_onr_research_tuesday_hook_runs_tuesday_and_catches_up_wednesday(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setattr(config, "SOCIAL_VIDEOS_DIR", str(tmp_path / "artifacts" / "social_videos"))
     monkeypatch.setattr(config, "DISCORD_GUILD_ID", 999)
     monkeypatch.setattr(config, "ONR_POLL_TIMEZONE", "America/Los_Angeles")
     la = ZoneInfo("America/Los_Angeles")
@@ -205,8 +201,15 @@ def test_onr_research_tuesday_hook_only_queues_on_tuesday(monkeypatch):
         cog = ONRResearchCog(bot)
 
     with patch("cogs.onr_research.ensure_tuesday_video_edition", AsyncMock()) as mock_ensure:
-        asyncio.run(cog._maybe_queue_weekly_edition(now=datetime(2026, 12, 16, 13, 0, tzinfo=la)))
+        asyncio.run(cog._maybe_queue_weekly_edition(now=datetime(2026, 12, 18, 13, 0, tzinfo=la)))
         mock_ensure.assert_not_awaited()
 
+        asyncio.run(cog._maybe_queue_weekly_edition(now=datetime(2026, 12, 16, 13, 0, tzinfo=la)))
+        assert mock_ensure.await_count == 1
+
+        _seed_edition(tmp_path, "2026-12-15")
+        asyncio.run(cog._maybe_queue_weekly_edition(now=datetime(2026, 12, 16, 13, 0, tzinfo=la)))
+        assert mock_ensure.await_count == 1
+
         asyncio.run(cog._maybe_queue_weekly_edition(now=datetime(2026, 12, 15, 13, 0, tzinfo=la)))
-        mock_ensure.assert_awaited_once()
+        assert mock_ensure.await_count == 2
