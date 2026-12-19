@@ -15,7 +15,7 @@ import config
 from context_engine.builder import build_bundle
 from context_engine.library_index import ContextLibrary
 from models.fireflies import FirefliesAlertState, FirefliesOverride, FirefliesPendingRegistry
-from models.meta import ThreadEntry, ThreadHistoryNote, load_threads_ledger
+from models.meta import MetaLoadError, apply_review_decision, atomic_write_json, load_review_queue
 from models.requests import ContextBuildRequest
 from ops.sync_sources import sync_all_sources
 from pipeline.ingest.fireflies import (
@@ -59,6 +59,7 @@ from utils.time_utils import parse_since_utc
 logger = logging.getLogger(__name__)
 
 SYNC_FRESHNESS_MINUTES = 20
+_summarizer_lock = asyncio.Lock()
 
 SCRIBE_GUIDES: dict[str, tuple[str, str]] = {
     "MAIN": (
@@ -139,7 +140,7 @@ def _save_fireflies_override(rec_id: str, override: FirefliesOverride) -> None:
         except Exception:
             raw = {}
     raw[rec_id] = override.model_dump(exclude_none=True)
-    ov_path.write_text(json.dumps(raw, indent=2), encoding="utf-8")
+    atomic_write_json(ov_path, raw)
 
 
 def _get_unclassified_fireflies(lib: ContextLibrary, skipped_ids: list[str] | None = None):
@@ -151,23 +152,7 @@ def _get_unclassified_fireflies(lib: ContextLibrary, skipped_ids: list[str] | No
 
 
 def load_queue() -> list[dict]:
-    queue_path = Path(config.META_DIR) / "pending_review.json"
-    if not queue_path.exists():
-        return []
-    try:
-        raw = queue_path.read_text(encoding="utf-8").strip()
-        return json.loads(raw) if raw else []
-    except Exception:
-        return []
-
-
-def save_queue(queue: list[dict]):
-    queue_path = Path(config.META_DIR) / "pending_review.json"
-    if not queue:
-        if queue_path.exists():
-            queue_path.unlink()
-    else:
-        queue_path.write_text(json.dumps(queue, indent=2), encoding="utf-8")
+    return load_review_queue(Path(config.META_DIR) / "pending_review.json")
 
 
 def _format_sync_age(sync_state) -> str:
@@ -233,7 +218,7 @@ async def handle_main_screen(interaction: discord.Interaction, session: MenuSess
 
     lib = ContextLibrary()
     entries = lib.query()
-    total_stale, _ = await asyncio.to_thread(count_stale_summaries, lib)
+    total_stale, _ = await asyncio.to_thread(count_stale_summaries, lib, fast_check=True)
     guide_p = Path(config.META_DIR) / "guide_context.md"
     if guide_p.exists():
         guide_date = datetime.fromtimestamp(guide_p.stat().st_mtime, tz=timezone.utc).strftime("%Y-%m-%d")
@@ -279,19 +264,9 @@ async def handle_main_screen(interaction: discord.Interaction, session: MenuSess
         buttons=[
             ButtonSpec(label="📦 Build Bundle", action="nav_bundles", style=discord.ButtonStyle.primary, row=0),
             ButtonSpec(label="📜 Monthly Digests", action="nav_digests", style=discord.ButtonStyle.primary, row=0),
-            ButtonSpec(
-                label=queue_label,
-                action="nav_review",
-                style=discord.ButtonStyle.success if queue_count > 0 else discord.ButtonStyle.secondary,
-                row=0,
-            ),
+            ButtonSpec(label=queue_label, action="nav_review", style=discord.ButtonStyle.success if queue_count > 0 else discord.ButtonStyle.secondary, row=0),
             ButtonSpec(label="🔄 Sync Sources Now", action="sync_now", style=discord.ButtonStyle.secondary, row=1),
-            ButtonSpec(
-                label=ff_btn_label,
-                action="nav_fireflies",
-                style=discord.ButtonStyle.danger if ff_warn else discord.ButtonStyle.secondary,
-                row=1,
-            ),
+            ButtonSpec(label=ff_btn_label, action="nav_fireflies", style=discord.ButtonStyle.danger if ff_warn else discord.ButtonStyle.secondary, row=1),
             ButtonSpec(label="⚙️ Maintenance", action="nav_maintenance", style=discord.ButtonStyle.secondary, row=1),
             ButtonSpec(label="❓ Guide", action="guide_show", style=discord.ButtonStyle.secondary, row=2),
             ButtonSpec(label="❌ Close", action="close_session", style=discord.ButtonStyle.danger, row=2),
@@ -359,6 +334,7 @@ async def handle_nav_bundles(
             max_tier=tier,
             since=since_date_str,
             older_than_days=older_than,
+            fast_check=True,
         )
         guide_note = ""
         if tier == "ec":
@@ -393,89 +369,22 @@ async def handle_nav_bundles(
         ButtonSpec(label="🔄 Refresh", action="nav_bundles", style=discord.ButtonStyle.secondary, row=0),
         ButtonSpec(label="❓ Guide", action="guide_show", style=discord.ButtonStyle.secondary, row=0),
         ButtonSpec(label="❌ Close", action="close_session", style=discord.ButtonStyle.danger, row=0),
-        ButtonSpec(
-            label="Compact",
-            action="bundle_set_profile",
-            payload="compact",
-            style=discord.ButtonStyle.primary if profile == "compact" else discord.ButtonStyle.secondary,
-            row=1,
-        ),
-        ButtonSpec(
-            label="Hybrid",
-            action="bundle_set_profile",
-            payload="hybrid",
-            style=discord.ButtonStyle.primary if profile == "hybrid" else discord.ButtonStyle.secondary,
-            row=1,
-        ),
-        ButtonSpec(
-            label="Full",
-            action="bundle_set_profile",
-            payload="full",
-            style=discord.ButtonStyle.primary if profile == "full" else discord.ButtonStyle.secondary,
-            row=1,
-        ),
-        ButtonSpec(
-            label=sync_btn_label,
-            action="bundle_toggle_resync",
-            style=discord.ButtonStyle.danger if force_resync else discord.ButtonStyle.secondary,
-            row=1,
-        ),
-        ButtonSpec(
-            label="Tier: EC",
-            action="bundle_set_tier",
-            payload="ec",
-            style=discord.ButtonStyle.primary if tier == "ec" else discord.ButtonStyle.secondary,
-            row=2,
-        ),
-        ButtonSpec(
-            label="Tier: ONR Dev",
-            action="bundle_set_tier",
-            payload="onr_dev",
-            style=discord.ButtonStyle.primary if tier == "onr_dev" else discord.ButtonStyle.secondary,
-            row=2,
-        ),
-        ButtonSpec(
-            label="Tier: Volunteer",
-            action="bundle_set_tier",
-            payload="volunteer",
-            style=discord.ButtonStyle.primary if tier == "volunteer" else discord.ButtonStyle.secondary,
-            row=2,
-        ),
-        ButtonSpec(
-            label="Window: 30d",
-            action="bundle_set_since",
-            payload="30d",
-            style=discord.ButtonStyle.primary if since_choice == "30d" else discord.ButtonStyle.secondary,
-            row=3,
-        ),
-        ButtonSpec(
-            label="Window: 90d",
-            action="bundle_set_since",
-            payload="90d",
-            style=discord.ButtonStyle.primary if since_choice == "90d" else discord.ButtonStyle.secondary,
-            row=3,
-        ),
-        ButtonSpec(
-            label="Window: All Time",
-            action="bundle_set_since",
-            payload="all",
-            style=discord.ButtonStyle.primary if since_choice == "all" else discord.ButtonStyle.secondary,
-            row=3,
-        ),
+        ButtonSpec(label="Compact", action="bundle_set_profile", payload="compact", style=discord.ButtonStyle.primary if profile == "compact" else discord.ButtonStyle.secondary, row=1),
+        ButtonSpec(label="Hybrid", action="bundle_set_profile", payload="hybrid", style=discord.ButtonStyle.primary if profile == "hybrid" else discord.ButtonStyle.secondary, row=1),
+        ButtonSpec(label="Full", action="bundle_set_profile", payload="full", style=discord.ButtonStyle.primary if profile == "full" else discord.ButtonStyle.secondary, row=1),
+        ButtonSpec(label=sync_btn_label, action="bundle_toggle_resync", style=discord.ButtonStyle.danger if force_resync else discord.ButtonStyle.secondary, row=1),
+        ButtonSpec(label="Tier: EC", action="bundle_set_tier", payload="ec", style=discord.ButtonStyle.primary if tier == "ec" else discord.ButtonStyle.secondary, row=2),
+        ButtonSpec(label="Tier: ONR Dev", action="bundle_set_tier", payload="onr_dev", style=discord.ButtonStyle.primary if tier == "onr_dev" else discord.ButtonStyle.secondary, row=2),
+        ButtonSpec(label="Tier: Volunteer", action="bundle_set_tier", payload="volunteer", style=discord.ButtonStyle.primary if tier == "volunteer" else discord.ButtonStyle.secondary, row=2),
+        ButtonSpec(label="Window: 30d", action="bundle_set_since", payload="30d", style=discord.ButtonStyle.primary if since_choice == "30d" else discord.ButtonStyle.secondary, row=3),
+        ButtonSpec(label="Window: 90d", action="bundle_set_since", payload="90d", style=discord.ButtonStyle.primary if since_choice == "90d" else discord.ButtonStyle.secondary, row=3),
+        ButtonSpec(label="Window: All Time", action="bundle_set_since", payload="all", style=discord.ButtonStyle.primary if since_choice == "all" else discord.ButtonStyle.secondary, row=3),
         ButtonSpec(label="🚀 Generate Bundle", action="bundle_build", style=discord.ButtonStyle.success, row=4),
     ]
     if has_bundle_artifact:
-        buttons.append(
-            ButtonSpec(label="📩 Also DM Me", action="dm_artifact", style=discord.ButtonStyle.secondary, row=4)
-        )
+        buttons.append(ButtonSpec(label="📩 Also DM Me", action="dm_artifact", style=discord.ButtonStyle.secondary, row=4))
 
-    spec = ScreenSpec(
-        content=content,
-        embed=None,
-        attachments=attachments or [],
-        clear_attachments=True,
-        buttons=buttons,
-    )
+    spec = ScreenSpec(content=content, embed=None, attachments=attachments or [], clear_attachments=True, buttons=buttons)
     await update_menu_message(interaction, spec, render_screen(session, spec))
 
 
@@ -537,7 +446,7 @@ async def handle_bundle_build(interaction: discord.Interaction, session: MenuSes
         if needs_prep:
             await progress.update(1, "🟦", detail="Scanning scoped entries", force=True)
             lib = ContextLibrary()
-            async with library_sync_lock:
+            async with _summarizer_lock:
                 if tier == "ec":
                     await progress.update(1, "🟦", detail="Checking guide_context.md")
                     _, guide_rebuilt = await ensure_guide_fresh(lib)
@@ -578,8 +487,7 @@ async def handle_bundle_build(interaction: discord.Interaction, session: MenuSes
         file_obj, attached_name, was_gz, attach_err = await prepare_workspace_attachment(filepath)
         size_kb = size_bytes / 1024
         est_tokens = len(bundle_str) // 4
-        notes = []
-        notes.append("sync skipped (fresh)" if skipped_sync else "sources synced")
+        notes = ["sync skipped (fresh)" if skipped_sync else "sources synced"]
         if guide_rebuilt:
             notes.append("guide rebuilt")
         if summarized_count:
@@ -668,63 +576,20 @@ async def handle_nav_digests(
         ButtonSpec(label="🔄 Refresh", action="nav_digests", style=discord.ButtonStyle.secondary, row=0),
         ButtonSpec(label="❓ Guide", action="guide_show", style=discord.ButtonStyle.secondary, row=0),
         ButtonSpec(label="❌ Close", action="close_session", style=discord.ButtonStyle.danger, row=0),
-        ButtonSpec(
-            label="EC Meetings",
-            action="digest_set_source",
-            payload="ec_transcript",
-            style=discord.ButtonStyle.primary if source_key == "ec_transcript" else discord.ButtonStyle.secondary,
-            row=1,
-        ),
-        ButtonSpec(
-            label="All Meetings",
-            action="digest_set_source",
-            payload="meeting_transcript",
-            style=discord.ButtonStyle.primary if source_key == "meeting_transcript" else discord.ButtonStyle.secondary,
-            row=1,
-        ),
-        ButtonSpec(
-            label="#leadership",
-            action="digest_set_source",
-            payload="discord:leadership",
-            style=discord.ButtonStyle.primary if source_key == "discord:leadership" else discord.ButtonStyle.secondary,
-            row=1,
-        ),
+        ButtonSpec(label="EC Meetings", action="digest_set_source", payload="ec_transcript", style=discord.ButtonStyle.primary if source_key == "ec_transcript" else discord.ButtonStyle.secondary, row=1),
+        ButtonSpec(label="All Meetings", action="digest_set_source", payload="meeting_transcript", style=discord.ButtonStyle.primary if source_key == "meeting_transcript" else discord.ButtonStyle.secondary, row=1),
+        ButtonSpec(label="#leadership", action="digest_set_source", payload="discord:leadership", style=discord.ButtonStyle.primary if source_key == "discord:leadership" else discord.ButtonStyle.secondary, row=1),
     ]
     for m in months:
-        buttons.append(
-            ButtonSpec(
-                label=m,
-                action="digest_set_month",
-                payload=m,
-                style=discord.ButtonStyle.primary if m == selected_month else discord.ButtonStyle.secondary,
-                row=2,
-            )
-        )
+        buttons.append(ButtonSpec(label=m, action="digest_set_month", payload=m, style=discord.ButtonStyle.primary if m == selected_month else discord.ButtonStyle.secondary, row=2))
 
-    buttons.append(
-        ButtonSpec(label="✨ Generate Digest", action="digest_run", style=discord.ButtonStyle.success, row=3)
-    )
+    buttons.append(ButtonSpec(label="✨ Generate Digest", action="digest_run", style=discord.ButtonStyle.success, row=3))
     if queue_count > 0:
-        buttons.append(
-            ButtonSpec(
-                label=f"⚖️ Review Proposals ({queue_count})",
-                action="nav_review",
-                style=discord.ButtonStyle.primary,
-                row=3,
-            )
-        )
+        buttons.append(ButtonSpec(label=f"⚖️ Review Proposals ({queue_count})", action="nav_review", style=discord.ButtonStyle.primary, row=3))
     if has_digest_artifact:
-        buttons.append(
-            ButtonSpec(label="📩 Also DM Me", action="dm_artifact", style=discord.ButtonStyle.secondary, row=3)
-        )
+        buttons.append(ButtonSpec(label="📩 Also DM Me", action="dm_artifact", style=discord.ButtonStyle.secondary, row=3))
 
-    spec = ScreenSpec(
-        content=content,
-        embed=None,
-        attachments=attachments or [],
-        clear_attachments=True,
-        buttons=buttons,
-    )
+    spec = ScreenSpec(content=content, embed=None, attachments=attachments or [], clear_attachments=True, buttons=buttons)
     await update_menu_message(interaction, spec, render_screen(session, spec))
 
 
@@ -767,7 +632,7 @@ async def handle_digest_run(interaction: discord.Interaction, session: MenuSessi
         await progress.update(0, "🟩")
         await progress.update(1, "🟦", detail="Checking guide_context.md", force=True)
 
-        async with library_sync_lock:
+        async with _summarizer_lock:
             lib = ContextLibrary()
             await ensure_guide_fresh(lib)
             await progress.update(1, "🟦", detail=f"Summarizing {source_key} ({target_month})")
@@ -856,56 +721,13 @@ async def handle_nav_review(interaction: discord.Interaction, session: MenuSessi
 
 
 async def handle_review_action(interaction: discord.Interaction, session: MenuSession, payload: str = None):
-    def _apply_review() -> str:
-        queue = load_queue()
-        if not queue:
-            return "ℹ️ Queue is already empty."
-        item = queue.pop(0)
-        tid = item.get("thread_id")
-        if payload == "skip":
-            queue.append(item)
-            save_queue(queue)
-            return f"⏭️ Skipped proposal for `{tid}`."
-        if payload == "reject":
-            save_queue(queue)
-            return f"❌ Rejected proposal for `{tid}`."
-        if payload == "accept":
-            ledger_path = Path(config.META_DIR) / "threads_ledger.json"
-            ledger = load_threads_ledger(ledger_path)
-
-            if tid not in ledger:
-                ledger[tid] = ThreadEntry(
-                    title=f"New Thread: {tid}",
-                    category="other",
-                    status=item.get("status", "active"),
-                    summary="AI proposed thread. Needs human summary.",
-                    last_updated=item.get("date", ""),
-                    last_updated_by_run=item.get("source_run", ""),
-                )
-            entry = ledger[tid]
-            if item.get("status"):
-                entry.status = item.get("status")
-            if item.get("date"):
-                entry.last_updated = item.get("date")
-            if item.get("source_run"):
-                entry.last_updated_by_run = item.get("source_run")
-
-            entry.history.append(
-                ThreadHistoryNote(
-                    date=item.get("date"),
-                    note=item.get("history_note"),
-                    source_entry=item.get("source_run"),
-                )
-            )
-            ledger_path.write_text(
-                json.dumps({k: v.model_dump(exclude_none=True) for k, v in ledger.items()}, indent=2),
-                encoding="utf-8",
-            )
-            save_queue(queue)
-            return f"✅ Accepted `{tid}` into `threads_ledger.json`."
-        return ""
-
-    session.status_banner = await asyncio.to_thread(_apply_review)
+    if payload not in ("accept", "reject", "skip"):
+        return await handle_nav_review(interaction, session)
+    try:
+        _, msg = await asyncio.to_thread(apply_review_decision, Path(config.META_DIR), payload)
+        session.status_banner = msg
+    except (MetaLoadError, ValueError) as e:
+        session.status_banner = f"❌ Review action blocked: {e}"
     await handle_nav_review(interaction, session)
 
 
@@ -929,7 +751,7 @@ async def handle_nav_fireflies(interaction: discord.Interaction, session: MenuSe
         quota_err = "FIREFLIES_API_KEY is not set in secrets/.env."
 
     raw_dir = Path(config.FIREFLIES_RAW_DIR)
-    verified_count = len(list(raw_dir.glob("*.json"))) if raw_dir.exists() else 0
+    verified_count = await asyncio.to_thread(lambda: len(list(raw_dir.glob("*.json"))) if raw_dir.exists() else 0)
 
     pending_reg = await pending_store.get_async("pending_transcription") or FirefliesPendingRegistry()
     pending_items = sorted(pending_reg.items.values(), key=lambda x: x.date, reverse=True)
@@ -975,14 +797,7 @@ async def handle_nav_fireflies(interaction: discord.Interaction, session: MenuSe
         ButtonSpec(label="🧹 Prune Oldest 10", action="ff_prune_preview", payload="10", style=discord.ButtonStyle.danger, row=1, disabled=api_disabled),
     ]
     if unclassified:
-        buttons.append(
-            ButtonSpec(
-                label=f"🏷️ Classify Unclassified ({len(unclassified)})",
-                action="nav_ff_classify",
-                style=discord.ButtonStyle.success,
-                row=2,
-            )
-        )
+        buttons.append(ButtonSpec(label=f"🏷️ Classify Unclassified ({len(unclassified)})", action="nav_ff_classify", style=discord.ButtonStyle.success, row=2))
     spec = ScreenSpec(content=content, embed=None, attachments=[], clear_attachments=True, buttons=buttons)
     await update_menu_message(interaction, spec, render_screen(session, spec))
 
@@ -1058,6 +873,7 @@ async def handle_ff_classify_skip(interaction: discord.Interaction, session: Men
 
 
 async def handle_ff_set_tier(interaction: discord.Interaction, session: MenuSession, payload: str = None):
+    await defer_workspace(interaction)
     entry_id = session.data_context.get("ff_classify_id")
     rec_id = session.data_context.get("ff_classify_rec_id")
     if not entry_id or not rec_id or not payload:
@@ -1176,7 +992,7 @@ async def handle_nav_maintenance(interaction: discord.Interaction, session: Menu
     await session_store.put_async(session.session_id, session)
 
     lib = ContextLibrary()
-    total_stale, llm_stale = await asyncio.to_thread(count_stale_summaries, lib)
+    total_stale, llm_stale = await asyncio.to_thread(count_stale_summaries, lib, fast_check=True)
     sync_state = await get_sync_status_async()
     guide_p = Path(config.META_DIR) / "guide_context.md"
     if guide_p.exists():
@@ -1209,13 +1025,7 @@ async def handle_nav_maintenance(interaction: discord.Interaction, session: Menu
         ButtonSpec(label="❓ Guide", action="guide_show", style=discord.ButtonStyle.secondary, row=0),
         ButtonSpec(label="❌ Close", action="close_session", style=discord.ButtonStyle.danger, row=0),
         ButtonSpec(label="🧠 Rebuild Guide Now", action="maint_rebuild_guide", style=discord.ButtonStyle.primary, row=1),
-        ButtonSpec(
-            label=f"🤖 Summarize All Stale ({total_stale})",
-            action="maint_summarize_all",
-            style=discord.ButtonStyle.primary,
-            row=1,
-            disabled=(total_stale == 0),
-        ),
+        ButtonSpec(label=f"🤖 Summarize All Stale ({total_stale})", action="maint_summarize_all", style=discord.ButtonStyle.primary, row=1, disabled=(total_stale == 0)),
         ButtonSpec(label="🗑️ Flush Caches", action="maint_flush_caches", style=discord.ButtonStyle.danger, row=1),
     ]
     spec = ScreenSpec(content=content, embed=None, attachments=[], clear_attachments=True, buttons=buttons)
@@ -1229,7 +1039,8 @@ async def handle_maint_rebuild_guide(interaction: discord.Interaction, session: 
     await progress.update(1, "🟦", detail="Calling LLM", force=True)
 
     try:
-        path = await build_guide_context(ContextLibrary())
+        async with _summarizer_lock:
+            path = await build_guide_context(ContextLibrary())
         await progress.update(1, "🟩")
         session.status_banner = f"✅ Rebuilt `{path.name}` at `{path}`."
     except Exception as e:
@@ -1251,14 +1062,19 @@ async def handle_maint_summarize_all(interaction: discord.Interaction, session: 
         async def _sum_cb(idx: int, total: int, title: str):
             await progress.update(1, "🟦", detail=f"{idx}/{total}: {title[:26]}")
 
-        async with library_sync_lock:
+        async with _summarizer_lock:
             count = await summarize_stale_transcripts(lib, force=False, progress_cb=_sum_cb)
         await progress.update(1, "🟩")
         session.status_banner = f"✅ Summarized `{count}` stale/missing document(s)."
     except Exception as e:
         session.status_banner = f"❌ Summarization stopped: {e}"
 
-    if not progress.token_expired:
+    if progress.token_expired:
+        try:
+            await interaction.user.send(f"🤖 **Scribe Summarizer Finished:** {session.status_banner}")
+        except Exception:
+            pass
+    else:
         await handle_nav_maintenance(interaction, session)
 
 
@@ -1436,7 +1252,7 @@ class ScribeMenuCog(commands.Cog):
             if config.GEMINI_API_KEY:
                 try:
                     lib = ContextLibrary()
-                    async with library_sync_lock:
+                    async with _summarizer_lock:
                         await ensure_guide_fresh(lib)
                         summarized = await summarize_stale_transcripts(lib, force=False)
                     if summarized:

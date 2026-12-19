@@ -1,4 +1,5 @@
 import asyncio
+from email.utils import parsedate_to_datetime
 import json
 import logging
 import re
@@ -19,12 +20,38 @@ from models.fireflies import (
     FirefliesSyncResult,
 )
 from models.library import AudienceTier
+from models.meta import atomic_write_json, atomic_write_text
 from services.cache import hash_of
 from services.http import get_session
 from services.state_store import TypedStateStore
 from context_engine.library_index import ContextLibrary
 
 logger = logging.getLogger(__name__)
+
+MAX_GRAPHQL_RETRIES = 3
+MAX_RETRY_SLEEP_SECONDS = 90.0
+
+
+class FirefliesRateLimitError(RuntimeError):
+    """Raised when Fireflies rate limits exceed bounded retry/sleep limits."""
+
+
+def _parse_retry_after(raw: str | None, default: float = 60.0) -> float:
+    if not raw:
+        return default
+    cleaned = raw.strip()
+    try:
+        return max(1.0, float(cleaned))
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(cleaned)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return max(1.0, (dt - datetime.now(timezone.utc)).total_seconds())
+    except Exception:
+        return default
+
 
 pending_store = TypedStateStore(FirefliesPendingRegistry, "fireflies")
 alert_store = TypedStateStore(FirefliesAlertState, "fireflies")
@@ -280,7 +307,12 @@ def formatted_path_for(transcript: dict) -> Path:
     return Path(config.FIREFLIES_FMT_DIR) / f"{date_prefix}_{safe_title}_{tid}.txt"
 
 
-async def _graphql_request(query: str, variables: dict | None = None) -> dict:
+async def _graphql_request(
+    query: str,
+    variables: dict | None = None,
+    max_retries: int = MAX_GRAPHQL_RETRIES,
+    max_sleep_seconds: float = MAX_RETRY_SLEEP_SECONDS,
+) -> dict:
     api_key = config.FIREFLIES_API_KEY
     if not api_key:
         raise ValueError("FIREFLIES_API_KEY is not configured in secrets/.env.")
@@ -291,7 +323,7 @@ async def _graphql_request(query: str, variables: dict | None = None) -> dict:
         "Authorization": f"Bearer {api_key}",
     }
 
-    while True:
+    for attempt in range(max_retries + 1):
         async with session.post(
             config.FIREFLIES_API_URL,
             json={"query": query, "variables": variables or {}},
@@ -299,9 +331,13 @@ async def _graphql_request(query: str, variables: dict | None = None) -> dict:
             timeout=60,
         ) as resp:
             if resp.status == 429:
-                wait_seconds = int(resp.headers.get("Retry-After", 60))
-                logger.warning(f"Fireflies 429 rate limit. Sleeping {wait_seconds + 1}s...")
-                await asyncio.sleep(wait_seconds + 1)
+                wait_seconds = _parse_retry_after(resp.headers.get("Retry-After"), default=60.0) + 1.0
+                if wait_seconds > max_sleep_seconds or attempt >= max_retries:
+                    raise FirefliesRateLimitError(
+                        f"Fireflies HTTP 429 rate limit exceeded (retry after ~{wait_seconds:.0f}s)."
+                    )
+                logger.warning(f"Fireflies 429 rate limit. Sleeping {wait_seconds:.1f}s (attempt {attempt + 1}/{max_retries})...")
+                await asyncio.sleep(wait_seconds)
                 continue
 
             resp.raise_for_status()
@@ -312,20 +348,35 @@ async def _graphql_request(query: str, variables: dict | None = None) -> dict:
                 code = (first_err.get("extensions") or {}).get("code")
                 if code == "too_many_requests":
                     retry_ms = ((first_err.get("extensions") or {}).get("metadata") or {}).get("retryAfter")
-                    wait_seconds = 60
+                    wait_seconds = 60.0
                     if retry_ms:
-                        wait_seconds = max(1, int((retry_ms / 1000) - time.time()) + 1)
-                    logger.warning(f"Fireflies GraphQL too_many_requests. Sleeping {wait_seconds}s...")
+                        try:
+                            wait_seconds = max(1.0, (float(retry_ms) / 1000.0) - time.time() + 1.0)
+                        except (TypeError, ValueError):
+                            wait_seconds = 60.0
+                    if wait_seconds > max_sleep_seconds or attempt >= max_retries:
+                        raise FirefliesRateLimitError(
+                            f"Fireflies GraphQL too_many_requests (retry after ~{wait_seconds:.0f}s); aborting to prevent sync deadlock."
+                        )
+                    logger.warning(
+                        f"Fireflies GraphQL too_many_requests. Sleeping {wait_seconds:.1f}s (attempt {attempt + 1}/{max_retries})..."
+                    )
                     await asyncio.sleep(wait_seconds)
                     continue
                 raise RuntimeError(json.dumps(payload["errors"]))
 
             remaining = resp.headers.get("X-RateLimit-Remaining")
-            if remaining is not None and int(remaining) <= 1:
-                reset_in = int(resp.headers.get("X-RateLimit-Reset", 5))
-                await asyncio.sleep(min(reset_in + 1, 65))
+            if remaining is not None:
+                try:
+                    if int(remaining) <= 1:
+                        reset_in = _parse_retry_after(resp.headers.get("X-RateLimit-Reset"), default=5.0)
+                        await asyncio.sleep(min(reset_in + 1.0, min(65.0, max_sleep_seconds)))
+                except ValueError:
+                    pass
 
             return payload["data"]
+
+    raise FirefliesRateLimitError("Fireflies rate limit retries exhausted.")
 
 
 async def fetch_quota() -> FirefliesQuota:
@@ -384,7 +435,7 @@ async def sync_fireflies() -> FirefliesSyncResult:
         raw_path = raw_dir / f"{tid}.json"
         existing_fmt = find_formatted_file(tid)
 
-        if is_verified_archived(raw_path, existing_fmt, tid):
+        if await asyncio.to_thread(is_verified_archived, raw_path, existing_fmt, tid):
             result.already_verified += 1
             pending_reg.items.pop(tid, None)
             continue
@@ -396,6 +447,8 @@ async def sync_fireflies() -> FirefliesSyncResult:
             msg = f"Failed to fetch Fireflies transcript {tid}: {e}"
             logger.error(msg)
             result.errors.append(msg)
+            if isinstance(e, FirefliesRateLimitError):
+                break
             continue
 
         if not transcript:
@@ -404,7 +457,7 @@ async def sync_fireflies() -> FirefliesSyncResult:
         meeting_info = transcript.get("meeting_info") or stub.get("meeting_info") or {}
         if not has_verified_sentences(transcript):
             stub_json = blanks_dir / f"{tid}.json"
-            stub_json.write_text(json.dumps(transcript, indent=2, ensure_ascii=False), encoding="utf-8")
+            await asyncio.to_thread(atomic_write_json, stub_json, transcript)
 
             prev = pending_reg.items.get(tid)
             pending_item = FirefliesPendingItem(
@@ -427,10 +480,11 @@ async def sync_fireflies() -> FirefliesSyncResult:
             transcript.get("title") or "", tid, overrides
         )
         fmt_path = formatted_path_for(transcript)
-        raw_path.write_text(json.dumps(transcript, indent=2, ensure_ascii=False), encoding="utf-8")
-        fmt_path.write_text(
+        await asyncio.to_thread(atomic_write_json, raw_path, transcript)
+        await asyncio.to_thread(
+            atomic_write_text,
+            fmt_path,
             format_transcript_text(transcript, source_type, category_tag, audience_tier),
-            encoding="utf-8",
         )
 
         blank_stub = blanks_dir / f"{tid}.json"
@@ -531,6 +585,8 @@ async def prune_recordings(
                 lf.write(json.dumps(record) + "\n")
         except Exception as e:
             result.failed.append(f"{tid}: {e}")
+            if isinstance(e, FirefliesRateLimitError):
+                break
 
         await asyncio.sleep(6.5)
 
