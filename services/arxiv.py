@@ -9,6 +9,15 @@ from services.http import get_session
 
 logger = logging.getLogger(__name__)
 
+_RESTRICTIVE_LICENSE_RE = re.compile(
+    r"(?:^|[^a-z0-9])(nc|nd|by-nc|by-nd|nc-sa|nc-nd|noncommercial|noderivs?|non-commercial|no-deriv|nonexclusive|all-rights-reserved)(?:$|[^a-z0-9])",
+    re.IGNORECASE,
+)
+_PERMISSIVE_LICENSE_RE = re.compile(
+    r"(creativecommons\.org/licenses/by(?:-sa)?(?:/|$)|creativecommons\.org/publicdomain|publicdomain/zero|\bpublic[\s-]*domain\b|\bcc0\b|\bcc[\s-]*by(?:-sa)?\b|\bmit\b|\bapache\b)",
+    re.IGNORECASE,
+)
+
 
 def clean_latex(text: str) -> str:
     """Cleans LaTeX math syntax and sub/superscripts commonly found in arXiv paper titles."""
@@ -152,11 +161,21 @@ async def scrape_paper_license(arxiv_id: str) -> Optional[str]:
 
 
 def verify_open_license(license_uri: str) -> bool:
-    """Returns True if the license is CC or Public Domain."""
+    """Returns True if the license is CC or Public Domain (includes NC/ND for Discord discussion)."""
     if not license_uri:
         return False
     uri_lower = license_uri.lower()
     return "creativecommons.org" in uri_lower or "publicdomain" in uri_lower
+
+
+def is_permissive_open_license(license_uri: Optional[str], license_display: Optional[str] = None) -> bool:
+    """Returns True only for permissive open licenses (CC BY, CC BY-SA, CC0/Public Domain, MIT, Apache), excluding NC/ND."""
+    combined = " ".join(s.strip() for s in (license_uri or "", license_display or "") if s and s.strip())
+    if not combined:
+        return False
+    if _RESTRICTIVE_LICENSE_RE.search(combined):
+        return False
+    return bool(_PERMISSIVE_LICENSE_RE.search(combined))
 
 
 def format_license_uri(uri: str) -> str:

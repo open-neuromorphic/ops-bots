@@ -5,6 +5,8 @@ import re
 from datetime import datetime
 from pathlib import Path
 
+from services.arxiv import is_permissive_open_license
+
 PACKAGE_DIR = Path(__file__).resolve().parent
 ASSETS = PACKAGE_DIR / "assets"
 TOP_N = 5
@@ -147,9 +149,29 @@ def clean(text: str | None) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
-def rank_items(items: list[dict], limit: int | None = None, force_rerank: bool = False) -> list[dict]:
+def filter_permissive_items(items: list[dict]) -> list[dict]:
+    """Keeps only permissive open-access papers (CC BY, CC BY-SA, CC0, etc.), excluding NC/ND/Silver."""
+    kept: list[dict] = []
+    for it in items:
+        if str(it.get("onr_tier") or "").strip().lower() == "silver":
+            continue
+        if not is_permissive_open_license(it.get("license"), it.get("license_display")):
+            continue
+        kept.append(it)
+    return kept
+
+
+def rank_items(
+    items: list[dict],
+    limit: int | None = None,
+    force_rerank: bool = False,
+    permissive_only: bool = True,
+) -> list[dict]:
     cap = int(limit or TOP_N)
     copied = [dict(it) for it in items]
+    if permissive_only:
+        copied = filter_permissive_items(copied)
+
     has_upstream_ranks = (
         copied
         and not force_rerank
@@ -157,13 +179,14 @@ def rank_items(items: list[dict], limit: int | None = None, force_rerank: bool =
         and len({it["rank"] for it in copied}) == len(copied)
     )
     if has_upstream_ranks:
-        return sorted(copied, key=lambda it: it["rank"])[:cap]
+        ranked = sorted(copied, key=lambda it: it["rank"])[:cap]
+    else:
+        def key(it: dict):
+            pub = it.get("published_date") or "9999"
+            return (-(it.get("flame_count") or 0), -(it.get("thread_messages") or 0), pub)
 
-    def key(it: dict):
-        pub = it.get("published_date") or "9999"
-        return (-(it.get("flame_count") or 0), -(it.get("thread_messages") or 0), pub)
+        ranked = sorted(copied, key=key)[:cap]
 
-    ranked = sorted(copied, key=key)[:cap]
     for i, it in enumerate(ranked, 1):
         it["rank"] = i
     return ranked
