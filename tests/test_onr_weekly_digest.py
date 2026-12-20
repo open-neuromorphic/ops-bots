@@ -24,12 +24,14 @@ def _make_item(
     license_uri: str = "http://creativecommons.org/licenses/by/4.0/",
     license_display: str = "CC BY",
     onr_tier: str = "Gold",
+    authors: list[str] | None = None,
 ) -> WeeklyTopPaperItem:
+    auth_list = authors or ["Alice Smith"]
     return WeeklyTopPaperItem(
         arxiv_id=arxiv_id,
         title=f"Paper {arxiv_id}",
-        authors=["Alice Smith"],
-        authors_display="Alice Smith",
+        authors=auth_list,
+        authors_display=format_authors_display(auth_list),
         abstract="Abstract",
         url=f"https://arxiv.org/abs/{arxiv_id}",
         published_date="2026-12-01T00:00:00Z",
@@ -138,7 +140,7 @@ def test_build_weekly_export_excludes_bot_nc_nd_and_filters_window():
 
     assert export.total_candidates_in_window == 2
     assert export.discussion_duration_hours == config.ONR_DISCUSSION_HOURS
-    assert [it.arxiv_id for it in export.items] == ["2612.00007", "2612.00001"] or {it.arxiv_id for it in export.items} == {"2612.00001", "2612.00007"}
+    assert {it.arxiv_id for it in export.items} == {"2612.00001", "2612.00007"}
     by_id = {it.arxiv_id: it for it in export.items}
     assert by_id["2612.00001"].title == "Spiking x₁ Test"
     assert by_id["2612.00001"].flame_count == 2
@@ -190,9 +192,10 @@ def test_tuesday_cohort_bounds_and_zero_vote_backfill():
     assert [it.arxiv_id for it in export.items] == ["2612.00010", "2612.00011", "2612.00012", "2612.00013"]
 
 
-def test_linkedin_format_builds_top_aligned_slides_and_filters_nc_nd():
+def test_linkedin_format_dark_landscape_no_hr_more_authors_and_nc_filter():
     tpl = get_format("linkedin")
     theme = load_theme()
+    many_authors = ["Author One", "Author Two", "Author Three", "Author Four", "Author Five", "Author Six"]
     payload = {
         "channel_name": "research-feed",
         "discussion_channel_name": "research",
@@ -200,7 +203,7 @@ def test_linkedin_format_builds_top_aligned_slides_and_filters_nc_nd():
         "window": {"start_utc": "2026-12-01T21:30:00+00:00", "end_utc": "2026-12-08T21:30:00+00:00"},
         "limit": 5,
         "items": [
-            _make_item("2612.00010", flames=4, msgs=1).model_dump() | {"rank": 1},
+            _make_item("2612.00010", flames=4, msgs=1, authors=many_authors).model_dump() | {"rank": 1},
             _make_item(
                 "2612.00099", flames=3, msgs=0,
                 license_uri="http://creativecommons.org/licenses/by-nc-nd/4.0/",
@@ -212,12 +215,23 @@ def test_linkedin_format_builds_top_aligned_slides_and_filters_nc_nd():
     slides = tpl.build_slides(payload, theme, discord_url="https://discord.gg/Xr5jzTQSpC")
     assert [name for name, _, _ in slides] == ["00_intro", "01_paper", "02_paper", "99_cta"]
     assert "Weekly Top 2" in slides[0][1]
+    assert ">01<" in slides[0][1] and ">02<" in slides[0][1]
     assert "2612.00099" not in slides[0][1]
-    assert "justify-content:flex-start" in slides[0][1]
-    assert "justify-content:flex-start" in slides[1][1]
-    assert "justify-content:flex-start" in slides[3][1]
-    assert "#342246" in slides[0][1] and "#342246" in slides[1][1]
+    for author in many_authors:
+        assert author in slides[0][1]
+        assert author in slides[1][1]
+    assert "#0e1621" in slides[0][1] and "#dce7f3" in slides[0][1]
+    assert "font-size:30px" in slides[0][1]
+    assert "gap:16px" in slides[0][1]
+    assert 'class="bg-net"' in slides[0][1]
+    assert "<hr" not in slides[0][1].lower()
+    assert 'class="rule"' not in slides[0][1]
+    assert "border-top" not in slides[0][1]
+    assert "border-bottom" not in slides[1][1]
+    assert "padding:158px 8px 0" in slides[1][1]
+    assert "padding:158px 8px 0" in slides[2][1]
     assert "#2<small>/ 2</small>" in slides[2][1]
+    assert "justify-content:center" in slides[3][1]
     assert "#research" in slides[3][1]
 
     empty_slides = tpl.build_slides({**payload, "items": []}, theme, discord_url="https://discord.gg/Xr5jzTQSpC")

@@ -14,7 +14,7 @@ from weakref import WeakKeyDictionary
 import config
 from models.social import VideoRenderResult
 from pipeline.video.formats import get_format
-from pipeline.video.slides_common import load_theme, missing_assets
+from pipeline.video.slides_common import asset_path, load_theme, missing_assets
 
 try:
     from playwright.async_api import async_playwright
@@ -27,6 +27,14 @@ DEFAULT_FPS = 30
 DEFAULT_TRANSITION = "smoothleft"
 DEFAULT_XFADE_S = 0.50
 DEFAULT_CRF = 18
+DEFAULT_AUDIO_VOLUME = 0.55
+
+SUPPORTED_AUDIO_EXTS = (".mp3", ".m4a", ".wav", ".ogg", ".aac", ".flac")
+PREFERRED_AUDIO_NAMES = (
+    "inspiring-optimistic-80s-synth-pop.mp3",
+    "inspiring-optimistic-80s-synth-pop-345070.mp3",
+    "osynthw-inspiring-optimistic-80s-synth-pop-345070.mp3",
+)
 
 CHROMIUM_CANDIDATES = (
     "/usr/bin/google-chrome",
@@ -104,6 +112,48 @@ def find_ffmpeg_executable(explicit_path: str | None = None) -> str:
     raise FileNotFoundError("ffmpeg executable not found on PATH or at /usr/bin/ffmpeg.")
 
 
+def find_audio_track(explicit_path: str | Path | None = None) -> Path | None:
+    """Resolves an explicit audio path, configured SOCIAL_VIDEO_AUDIO_PATH, or first track in assets/audio/."""
+    if explicit_path is not None and str(explicit_path).strip():
+        raw = os.path.expanduser(str(explicit_path).strip())
+        cand = Path(raw)
+        if not cand.is_absolute():
+            if cand.is_file():
+                return cand.resolve()
+            proj_cand = config.PROJECT_ROOT / cand
+            if proj_cand.is_file():
+                return proj_cand.resolve()
+        if not cand.is_file():
+            raise FileNotFoundError(f"Audio track not found: {cand}")
+        return cand.resolve()
+
+    conf_path = getattr(config, "SOCIAL_VIDEO_AUDIO_PATH", None)
+    if conf_path and str(conf_path).strip():
+        raw_conf = os.path.expanduser(str(conf_path).strip())
+        cand = Path(raw_conf)
+        if not cand.is_absolute():
+            for base in (config.PROJECT_ROOT, asset_path("audio")):
+                if (base / cand).is_file():
+                    return (base / cand).resolve()
+        elif cand.is_file():
+            return cand.resolve()
+        logger.warning(f"Configured SOCIAL_VIDEO_AUDIO_PATH '{conf_path}' not found; falling back to assets/audio/.")
+
+    audio_dir = asset_path("audio")
+    if audio_dir.is_dir():
+        for name in PREFERRED_AUDIO_NAMES:
+            preferred = audio_dir / name
+            if preferred.is_file():
+                return preferred.resolve()
+        others = sorted(
+            p for p in audio_dir.iterdir()
+            if p.is_file() and p.suffix.lower() in SUPPORTED_AUDIO_EXTS
+        )
+        if others:
+            return others[0].resolve()
+    return None
+
+
 def compute_total_duration(durations: list[float], xfade_s: float = DEFAULT_XFADE_S) -> float:
     if not durations:
         return 0.0
@@ -127,6 +177,8 @@ def build_ffmpeg_command(
     transition: str = DEFAULT_TRANSITION,
     xfade_s: float = DEFAULT_XFADE_S,
     silent_audio: bool = True,
+    audio_path: Path | None = None,
+    audio_volume: float = DEFAULT_AUDIO_VOLUME,
     crf: int = DEFAULT_CRF,
     ffmpeg_bin: str = "ffmpeg",
 ) -> list[str]:
@@ -150,7 +202,9 @@ def build_ffmpeg_command(
     for path, dur in slides:
         cmd.extend(["-loop", "1", "-framerate", str(fps), "-t", f"{dur:.3f}", "-i", str(path)])
 
-    if silent_audio:
+    if audio_path is not None:
+        cmd.extend(["-vn", "-stream_loop", "-1", "-i", str(audio_path)])
+    elif silent_audio:
         cmd.extend([
             "-f", "lavfi", "-t", f"{total_dur:.3f}",
             "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
@@ -176,9 +230,25 @@ def build_ffmpeg_command(
             cum_dur = cum_dur + durations[idx] - xfade_s
             prev_label = out_label
 
+    if audio_path is not None:
+        audio_idx = len(slides)
+        vol = max(0.0, min(float(audio_volume), 2.0))
+        fade_in_d = min(0.50, total_dur * 0.15)
+        fade_out_d = min(1.50, total_dur * 0.25)
+        fade_out_start = max(0.0, total_dur - fade_out_d)
+        filter_parts.append(
+            f"[{audio_idx}:a]atrim=0:{total_dur:.3f},asetpts=PTS-STARTPTS,"
+            f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
+            f"volume={vol:.2f},"
+            f"afade=t=in:st=0:d={fade_in_d:.3f},"
+            f"afade=t=out:st={fade_out_start:.3f}:d={fade_out_d:.3f}[aout]"
+        )
+
     cmd.extend(["-filter_complex", ";".join(filter_parts), "-map", "[vout]"])
 
-    if silent_audio:
+    if audio_path is not None:
+        cmd.extend(["-map", "[aout]", "-c:a", "aac", "-b:a", "192k", "-shortest"])
+    elif silent_audio:
         cmd.extend(["-map", f"{len(slides)}:a", "-c:a", "aac", "-b:a", "128k", "-shortest"])
     else:
         cmd.append("-an")
@@ -240,7 +310,6 @@ async def render_slides_async(
                 )
                 page = await context.new_page()
                 for stem, html_str, duration in specs:
-                    # Navigate via file:// URI in stills_dir so local @font-face woff2 and logo assets load.
                     tmp_html = stills_path / f"._{stem}.html"
                     out_png = stills_path / f"{stem}.png"
                     await asyncio.to_thread(tmp_html.write_text, html_str, encoding="utf-8")
@@ -268,22 +337,41 @@ async def stitch_slides_async(
     transition: str | None = None,
     xfade_s: float | None = None,
     silent_audio: bool = True,
+    audio_path: str | Path | None = None,
+    audio_volume: float | None = None,
     crf: int = DEFAULT_CRF,
     ffmpeg_bin: str | None = None,
 ) -> Path:
-    """Stitches PNG slide stills into an H.264 MP4 with xfade transitions via async FFmpeg."""
+    """Stitches PNG slide stills into an H.264 MP4 with xfade transitions and optional background music."""
     async with _acquire_render_lock():
         eff_fps = config.SOCIAL_VIDEO_FPS if fps is None else fps
         eff_transition = config.SOCIAL_VIDEO_TRANSITION if transition is None else transition
         eff_xfade = config.SOCIAL_VIDEO_XFADE_SECONDS if xfade_s is None else xfade_s
+        eff_vol = config.SOCIAL_VIDEO_AUDIO_VOLUME if audio_volume is None else audio_volume
         exe = find_ffmpeg_executable(ffmpeg_bin)
+
+        resolved_audio: Path | None = None
+        if silent_audio or audio_path is not None:
+            resolved_audio = await asyncio.to_thread(find_audio_track, audio_path)
+            if resolved_audio is None and silent_audio:
+                logger.warning(
+                    "No background music file found in pipeline/video/assets/audio/; stitching with silent AAC track."
+                )
 
         out_path = Path(out_mp4)
         await asyncio.to_thread(out_path.parent.mkdir, parents=True, exist_ok=True)
 
         cmd = build_ffmpeg_command(
-            slides=slides, out_mp4=out_path, fps=eff_fps, transition=eff_transition,
-            xfade_s=eff_xfade, silent_audio=silent_audio, crf=crf, ffmpeg_bin=exe,
+            slides=slides,
+            out_mp4=out_path,
+            fps=eff_fps,
+            transition=eff_transition,
+            xfade_s=eff_xfade,
+            silent_audio=silent_audio,
+            audio_path=resolved_audio,
+            audio_volume=eff_vol,
+            crf=crf,
+            ffmpeg_bin=exe,
         )
         proc = await asyncio.create_subprocess_exec(
             *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
@@ -309,6 +397,8 @@ async def render_video_edition_async(
     transition: str | None = None,
     xfade_s: float | None = None,
     silent_audio: bool = True,
+    audio_path: str | Path | None = None,
+    audio_volume: float | None = None,
     crf: int = DEFAULT_CRF,
     force_rerank: bool = False,
     include_cta: bool = True,
@@ -320,6 +410,10 @@ async def render_video_edition_async(
         eff_fps = config.SOCIAL_VIDEO_FPS if fps is None else fps
         eff_transition = config.SOCIAL_VIDEO_TRANSITION if transition is None else transition
         eff_xfade = config.SOCIAL_VIDEO_XFADE_SECONDS if xfade_s is None else xfade_s
+
+        resolved_audio: Path | None = None
+        if silent_audio or audio_path is not None:
+            resolved_audio = await asyncio.to_thread(find_audio_track, audio_path)
 
         out_path = Path(out_mp4)
         await asyncio.to_thread(out_path.parent.mkdir, parents=True, exist_ok=True)
@@ -340,8 +434,16 @@ async def render_video_edition_async(
                 force_rerank=force_rerank, include_cta=include_cta, chromium_path=chromium_path,
             )
             await stitch_slides_async(
-                slides=slides, out_mp4=out_path, fps=eff_fps, transition=eff_transition,
-                xfade_s=eff_xfade, silent_audio=silent_audio, crf=crf, ffmpeg_bin=ffmpeg_bin,
+                slides=slides,
+                out_mp4=out_path,
+                fps=eff_fps,
+                transition=eff_transition,
+                xfade_s=eff_xfade,
+                silent_audio=silent_audio,
+                audio_path=resolved_audio,
+                audio_volume=audio_volume,
+                crf=crf,
+                ffmpeg_bin=ffmpeg_bin,
             )
             total_dur = compute_total_duration([dur for _, dur in slides], xfade_s=eff_xfade)
             file_size = await asyncio.to_thread(lambda: out_path.stat().st_size if out_path.exists() else 0)
@@ -351,6 +453,7 @@ async def render_video_edition_async(
                 duration_seconds=round(total_dur, 3),
                 slide_names=[p.name for p, _ in slides],
                 file_size_bytes=file_size,
+                audio_track=resolved_audio.name if resolved_audio else None,
             )
         finally:
             if tmp_stills is not None:

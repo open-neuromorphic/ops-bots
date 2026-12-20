@@ -91,7 +91,9 @@
     "linkedin_author_urn": "urn:li:organization:00000000",
     "video_fps": 30,
     "video_transition": "smoothleft",
-    "video_xfade_seconds": 0.5
+    "video_xfade_seconds": 0.5,
+    "video_audio_volume": 0.55,
+    "video_music_credit": "🎵 Music: \"Inspiring Optimistic 80s Synth Pop\" by Osynthw — https://pixabay.com/music/synthwave-inspiring-optimistic-80s-synth-pop-345070/"
   },
   "llm_upgrades": {
     "monthly_budget_usd": 6.0,

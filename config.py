@@ -89,7 +89,7 @@ ONR_PROPOSAL_DAYS: int = get_conf("onr_research.proposal_expiration_days", 7)
 ARXIV_CURRENT_QUERY: str = get_conf("onr_research.arxiv_query", 'all:neuromorphic')
 ARXIV_CURRENT_FLAGS: str = get_conf("onr_research.arxiv_flags", "sortBy=submittedDate&sortOrder=descending")
 
-MAX_LOGO_IMAGE_BYTES: int = get_conf("pr_automation.max_logo_bytes", 5_000_000)
+MAX_LOGO_IMAGE_BYTES: int = get_conf("pr_automation.max_logo_bytes", 5000000)
 ALLOWED_LOGO_CONTENT_TYPES: str = get_conf("pr_automation.allowed_logo_types", "image/png,image/jpeg,image/gif,image/webp")
 IMAGE_FETCH_TIMEOUT_SECONDS: int = get_conf("pr_automation.image_fetch_timeout_seconds", 20)
 ALLOWED_LOGO_CONTENT_TYPES_SET: set[str] = {t.strip() for t in ALLOWED_LOGO_CONTENT_TYPES.split(",") if t.strip()}
@@ -210,6 +210,14 @@ DISCORD_INVITE_URL: str = str(
 SOCIAL_VIDEO_FPS: int = int(get_conf("social_publishing.video_fps", 30))
 SOCIAL_VIDEO_TRANSITION: str = str(get_conf("social_publishing.video_transition", "smoothleft"))
 SOCIAL_VIDEO_XFADE_SECONDS: float = float(get_conf("social_publishing.video_xfade_seconds", 0.50))
+SOCIAL_VIDEO_AUDIO_PATH: str | None = get_conf("social_publishing.video_audio_path", None)
+SOCIAL_VIDEO_AUDIO_VOLUME: float = float(get_conf("social_publishing.video_audio_volume", 0.55))
+SOCIAL_VIDEO_MUSIC_CREDIT: str = str(
+    get_conf(
+        "social_publishing.video_music_credit",
+        '🎵 Music: "Inspiring Optimistic 80s Synth Pop" by Osynthw — https://pixabay.com/music/synthwave-inspiring-optimistic-80s-synth-pop-345070/',
+    )
+)
 
 DEFAULT_LLM_UPGRADE_POLICY: dict[str, dict[str, str]] = {
     "ec_transcript": {"model": "gemini-4-neon", "thinking_level": "medium", "service_tier": "standard"},

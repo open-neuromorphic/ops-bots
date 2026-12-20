@@ -27,6 +27,8 @@ class PlatformPublishState(BaseModel):
     stills_dir: Optional[str] = None
     caption_text: Optional[str] = None
     review_message_id: Optional[int] = None
+    review_thread_id: Optional[int] = None
+    review_starter_message_id: Optional[int] = None
     external_asset_urn: Optional[str] = None
     external_post_url: Optional[str] = None
     error_message: Optional[str] = None
@@ -49,3 +51,4 @@ class VideoRenderResult(BaseModel):
     duration_seconds: float
     slide_names: List[str]
     file_size_bytes: int
+    audio_track: Optional[str] = None

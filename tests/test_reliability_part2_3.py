@@ -124,15 +124,12 @@ def test_social_approve_concurrent_clicks_publish_only_once(tmp_path, monkeypatc
     assert any(("already in progress" in m.lower()) or ("already published" in m.lower()) for m in msgs)
 
 
-def test_edit_caption_updates_attachment_and_rerender_disables_old_card(tmp_path, monkeypatch):
+def test_edit_caption_updates_embed_and_rerender_reuses_thread_and_disables_old_card(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "STATE_DIR", str(tmp_path / "state"))
     monkeypatch.setattr(config, "SOCIAL_VIDEOS_DIR", str(tmp_path / "artifacts" / "social_videos"))
     ed = _seed_social(tmp_path, "2026-12-15")
 
-    mp4_att = MagicMock(filename="2026-12-15_linkedin.mp4")
-    old_cap_att = MagicMock(filename="2026-12-15_linkedin_caption.txt")
     src_msg = MagicMock()
-    src_msg.attachments = [mp4_att, old_cap_att]
     src_msg.edit = AsyncMock()
 
     async def _run_edit():
@@ -141,23 +138,35 @@ def test_edit_caption_updates_attachment_and_rerender_disables_old_card(tmp_path
         await modal.on_submit(_make_admin_interaction())
 
     asyncio.run(_run_edit())
-    atts = src_msg.edit.await_args.kwargs["attachments"]
-    assert atts[0] is mp4_att
-    assert isinstance(atts[1], discord.File) and atts[1].filename == "2026-12-15_linkedin_caption.txt"
+    edit_kwargs = src_msg.edit.await_args.kwargs
+    assert "attachments" not in edit_kwargs
+    assert "Updated LinkedIn caption" in edit_kwargs["embed"].description
 
     old_review_msg = MagicMock(edit=AsyncMock())
     new_review_msg = MagicMock(id=8888)
+    existing_thread = MagicMock(id=6666, archived=False)
+    existing_thread.fetch_message = AsyncMock(return_value=old_review_msg)
+    existing_thread.send = AsyncMock(return_value=new_review_msg)
+
+    starter_msg = MagicMock(edit=AsyncMock())
     chan = MagicMock(spec=discord.TextChannel)
     chan.guild = MagicMock(filesize_limit=20 * 1024 * 1024)
-    chan.fetch_message = AsyncMock(return_value=old_review_msg)
-    chan.send = AsyncMock(return_value=new_review_msg)
+    chan.guild.get_thread.return_value = existing_thread
+    chan.fetch_message = AsyncMock(return_value=starter_msg)
+    chan.send = AsyncMock()
 
     ed.platforms["linkedin"].review_message_id = 7777
+    ed.platforms["linkedin"].review_thread_id = 6666
+    ed.platforms["linkedin"].review_starter_message_id = 6660
     social_editions_store.put("2026-12-15", ed)
+
     asyncio.run(post_review_card(chan, ed, platform="linkedin"))
 
-    chan.fetch_message.assert_awaited_once_with(7777)
+    chan.send.assert_not_awaited()
+    existing_thread.fetch_message.assert_awaited_once_with(7777)
     assert all(c.disabled for c in old_review_msg.edit.await_args.kwargs["view"].children)
+    existing_thread.send.assert_awaited_once()
+    assert len(existing_thread.send.await_args.kwargs["files"]) == 1
     assert social_editions_store.get("2026-12-15").platforms["linkedin"].review_message_id == 8888
 
 
