@@ -15,6 +15,9 @@ from utils.template import render_template
 LINKEDIN_MAX_CHARS = 3000
 YOUTUBE_MAX_CHARS = 4000
 YOUTUBE_TITLE_MAX_CHARS = 100
+BLUESKY_POST_MAX_CHARS = 300
+BLUESKY_THREAD_MAX_CHARS = 4000
+BLUESKY_THREAD_SEP = "\n---\n"
 
 
 def _clip_youtube_title(window_label: str, item_count: int, limit: int) -> str:
@@ -29,6 +32,13 @@ def _clip_youtube_title(window_label: str, item_count: int, limit: int) -> str:
         if len(cand) <= YOUTUBE_TITLE_MAX_CHARS:
             return cand
     return candidates[-1][: YOUTUBE_TITLE_MAX_CHARS - 1].rstrip() + "…"
+
+
+def _clip_text(text: str, max_chars: int) -> str:
+    cleaned = text.strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return cleaned[: max(0, max_chars - 1)].rstrip() + "…"
 
 
 def _build_template_items(ranked: list[dict], max_chars: int, max_names: int) -> list[dict]:
@@ -131,6 +141,73 @@ def build_youtube_post(
     )
 
 
+def build_bluesky_post(
+    export: WeeklyTopPapersExport,
+    discord_url: str | None = None,
+    music_credit: str | None = None,
+) -> str:
+    """Renders a `---`-delimited Bluesky thread where every post fits within 300 chars."""
+    invite_url = (discord_url or config.DISCORD_INVITE_URL).strip()
+    credit = (config.SOCIAL_VIDEO_MUSIC_CREDIT if music_credit is None else music_credit).strip()
+    raw = export.model_dump() if isinstance(export, WeeklyTopPapersExport) else dict(export)
+    limit = int(raw.get("limit") or TOP_N)
+    ranked = rank_items(list(raw.get("items") or []), limit=limit)
+    feed_chan, disc_chan, disc_duration = channel_copy(raw)
+    window_label = fmt_window(raw)
+    win_part = f" ({window_label})" if window_label else ""
+
+    posts: list[str] = []
+    if ranked:
+        root = (
+            f"🔥 This week's hottest open-access neuromorphic papers{win_part} — voted by the Open Neuromorphic community!\n\n"
+            f"Links & Discord voting below 👇🧵\n\n"
+            f"#NeuromorphicComputing #OpenScience #SpikingNeuralNetworks"
+        )
+        posts.append(_clip_text(root, BLUESKY_POST_MAX_CHARS))
+
+        total = len(ranked)
+        for it in ranked:
+            rank = int(it["rank"])
+            title = clean(it.get("title")) or "Untitled paper"
+            url = it.get("url") or f"https://arxiv.org/abs/{it.get('arxiv_id', '')}"
+            flames = int(it.get("flame_count") or 0)
+            msgs = int(it.get("thread_messages") or 0)
+
+            stats_parts = []
+            if flames > 0:
+                stats_parts.append(f"🔥 {flames} vote{'' if flames == 1 else 's'}")
+            if msgs > 0:
+                stats_parts.append(f"💬 {msgs} comment{'' if msgs == 1 else 's'}")
+            footer = f"{url}" + (f" · {' · '.join(stats_parts)}" if stats_parts else "")
+
+            authors = fit_authors(it, max_chars=75, max_names=3)
+            prefix = f"{rank}/{total} "
+            overhead = len(prefix) + len(authors) + len(footer) + 2
+            max_title = max(40, BLUESKY_POST_MAX_CHARS - overhead)
+            clipped_title = _clip_text(title, max_title)
+            reply = f"{prefix}{clipped_title}\n{authors}\n{footer}" if authors else f"{prefix}{clipped_title}\n{footer}"
+            posts.append(_clip_text(reply, BLUESKY_POST_MAX_CHARS))
+    else:
+        empty_root = (
+            f"🔬 Open Neuromorphic Weekly Research Roundup{win_part}\n\n"
+            f"Help vote on next week's Top {limit} open-access neuromorphic papers on Discord: {invite_url}\n\n"
+            f"#NeuromorphicComputing #OpenScience #SpikingNeuralNetworks"
+        )
+        posts.append(_clip_text(empty_root, BLUESKY_POST_MAX_CHARS))
+
+    disc_hint = f" in #{disc_chan}" if disc_chan != feed_chan else ""
+    cta = (
+        f"👉 Vote on next week's Top {limit} & discuss papers on our Discord: {invite_url}\n"
+        f"React 🔥 in #{feed_chan} or start a {disc_duration} thread{disc_hint}!"
+    )
+    if credit:
+        with_credit = f"{cta}\n\n{credit}"
+        cta = with_credit if len(with_credit) <= BLUESKY_POST_MAX_CHARS else cta
+    posts.append(_clip_text(cta, BLUESKY_POST_MAX_CHARS))
+
+    return BLUESKY_THREAD_SEP.join(posts)
+
+
 def build_youtube_vote_comment(
     export: WeeklyTopPapersExport | dict | None = None,
     discord_url: str | None = None,
@@ -163,4 +240,6 @@ def build_caption_for_platform(
         return build_linkedin_post(export, discord_url=discord_url, music_credit=music_credit)
     if platform == "youtube":
         return build_youtube_post(export, discord_url=discord_url, music_credit=music_credit)
+    if platform == "bluesky":
+        return build_bluesky_post(export, discord_url=discord_url, music_credit=music_credit)
     raise ValueError(f"Unsupported social caption platform: {platform}")

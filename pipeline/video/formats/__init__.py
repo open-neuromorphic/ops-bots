@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from pipeline.video.formats import linkedin, youtube
+from pipeline.video.formats import bluesky, linkedin, youtube
 
 FORMATS = {
+    "bluesky": bluesky,
     "linkedin": linkedin,
     "youtube": youtube,
 }

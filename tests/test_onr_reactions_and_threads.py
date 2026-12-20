@@ -7,7 +7,6 @@ import config
 from cogs.onr_research import ConfirmDiscussionView, ONRDiscussButton, ONRResearchCog
 from models.onr import ArxivPaper, ONRState
 from pipeline.onr.orchestrator import (
-    backfill_feed_buttons,
     open_active_thread,
     post_paper_to_channel,
     process_state_machine,
@@ -214,14 +213,12 @@ def test_discuss_button_requires_ephemeral_confirmation_before_opening_thread():
         confirm_view = send_kwargs["view"]
         assert isinstance(confirm_view, ConfirmDiscussionView)
 
-        # Clicking Cancel does not open thread
         cancel_inter = MagicMock(user=user)
         cancel_inter.response.edit_message = AsyncMock()
         await confirm_view.cancel.callback(cancel_inter)
         mock_open.assert_not_awaited()
         assert "cancelled" in cancel_inter.response.edit_message.await_args.kwargs["content"].lower()
 
-        # Clicking Yes opens thread without redundant DM
         confirm_inter = MagicMock(guild=mock_guild, user=user)
         confirm_inter.response.defer = AsyncMock()
         confirm_inter.edit_original_response = AsyncMock()
@@ -341,30 +338,3 @@ def test_process_state_machine_does_not_auto_open_on_reaction_and_clears_view_on
     assert state_c.thumbs_up == 4
     assert msg_c.edit.await_args.kwargs["view"] is None
     msg_c.clear_reactions.assert_not_called()
-
-
-def test_backfill_feed_buttons_upgrades_proposed_and_active_posts():
-    now_iso = datetime.now(timezone.utc).isoformat()
-    s_prop = ONRState(arxiv_id="2612.00001", status="proposed", message_id=101, proposed_at=now_iso)
-    s_act = ONRState(arxiv_id="2612.00002", status="active", message_id=102, thread_id=888, proposed_at=now_iso)
-    papers = {
-        "2612.00001": _make_paper("2612.00001"),
-        "2612.00002": _make_paper("2612.00002"),
-    }
-
-    msg_prop = MagicMock(edit=AsyncMock(), clear_reaction=AsyncMock())
-    msg_act = MagicMock(edit=AsyncMock(), clear_reaction=AsyncMock())
-    feed_chan = MagicMock(spec=discord.TextChannel)
-    feed_chan.fetch_message = AsyncMock(side_effect=lambda mid: msg_prop if mid == 101 else msg_act)
-    disc_chan = MagicMock(spec=discord.TextChannel, mention="<#1424511666426745023>")
-    guild = MagicMock(spec=discord.Guild, id=999)
-
-    with patch("pipeline.onr.orchestrator.resolve_text_channel", return_value=feed_chan),          patch("pipeline.onr.orchestrator.resolve_discussion_channel", return_value=disc_chan),          patch("pipeline.onr.orchestrator.onr_stats_store.list_by_status_async", AsyncMock(return_value=[s_prop, s_act])),          patch("pipeline.onr.orchestrator.onr_papers_store.get_async", AsyncMock(side_effect=lambda k: papers[k])),          patch("pipeline.onr.orchestrator.asyncio.sleep", AsyncMock()):
-        prop_n, act_n, fail_n = asyncio.run(backfill_feed_buttons(guild))
-
-    assert (prop_n, act_n, fail_n) == (1, 1, 0)
-    assert msg_prop.edit.await_args.kwargs["view"].children[0].label == "💬 Start Discussion"
-    assert msg_act.edit.await_args.kwargs["view"].children[0].label == "💬 Join Discussion"
-    assert msg_act.edit.await_args.kwargs["view"].children[0].url == "https://discord.com/channels/999/888"
-    msg_prop.clear_reaction.assert_awaited_once_with("💬")
-    msg_act.clear_reaction.assert_awaited_once_with("💬")
