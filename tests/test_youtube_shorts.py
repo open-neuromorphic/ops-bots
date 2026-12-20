@@ -260,6 +260,7 @@ def test_multiplatform_tuesday_queue_renders_separate_threads_and_tracks_partial
     monkeypatch.setattr(config, "DISCORD_GUILD_ID", 999)
     monkeypatch.setattr(config, "SOCIAL_VIDEO_PLATFORMS", ["linkedin", "youtube"])
     monkeypatch.setattr(config, "LINKEDIN_ACCESS_TOKEN", None)
+    monkeypatch.setattr(config, "YOUTUBE_TOKEN_FILE", str(tmp_path / "missing_yt_token.json"))
 
     export = _sample_export()
     mock_guild = MagicMock(spec=discord.Guild)

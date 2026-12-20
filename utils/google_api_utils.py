@@ -19,7 +19,7 @@ def get_credentials(token_file: str, scopes: List[str], allow_interactive: bool 
             creds.refresh(Request())
         elif allow_interactive:
             flow = InstalledAppFlow.from_client_secrets_file(config.CREDENTIALS_FILE, scopes)
-            creds = flow.run_local_server(port=0)
+            creds = flow.run_local_server(port=0, access_type="offline", prompt="consent")
         else:
             raise RuntimeError(
                 f"Google credentials missing or expired at '{token_file}'. "

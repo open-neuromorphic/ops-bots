@@ -21,6 +21,7 @@ from pipeline.video.renderer import render_video_edition_async
 from pipeline.video.slides_common import fmt_window
 from services.linkedin import is_linkedin_configured, publish_linkedin_video
 from services.state_store import TypedStateStore
+from services.youtube import is_youtube_configured, parse_youtube_caption, publish_youtube_short
 from utils.checks import has_any_clearance, require_any_clearance, resolve_member
 from utils.discord_utils import report_error, resolve_text_channel
 
@@ -44,7 +45,19 @@ def _platform_display(platform: str) -> str:
 
 
 def _is_api_publish_ready(platform: str) -> bool:
-    return platform == "linkedin" and is_linkedin_configured()
+    if platform == "linkedin":
+        return is_linkedin_configured()
+    if platform == "youtube":
+        return is_youtube_configured()
+    return False
+
+
+def _publishing_mode_label(platform: str) -> str:
+    if platform == "linkedin" and is_linkedin_configured():
+        return "LinkedIn API"
+    if platform == "youtube" and is_youtube_configured():
+        return f"YouTube API ({config.YOUTUBE_PRIVACY_STATUS})"
+    return "Manual Posting"
 
 
 def _get_edition_lock(edition_id: str, platform: str) -> asyncio.Lock:
@@ -109,9 +122,10 @@ def _build_starter_content(
     if pstate.status == "rejected":
         who = f" by {actor_mention}" if actor_mention else ""
         return f"{header}\n❌ Status: `rejected`{who}"
+    action_hint = "approve & publish" if _is_api_publish_ready(platform) else "mark posted"
     return (
         f"{header}\n"
-        f"Status: `{pstate.status}` · {paper_count} paper(s) · Open thread to preview video, edit caption, or mark posted."
+        f"Status: `{pstate.status}` · {paper_count} paper(s) · Open thread to preview video, edit caption, or {action_hint}."
     )
 
 
@@ -238,8 +252,7 @@ def build_review_embed(
         mp4 = Path(pstate.rendered_mp4_path)
         size_mb = (mp4.stat().st_size / (1024 * 1024)) if mp4.is_file() else 0.0
         meta_lines.append(f"**Video:** `{mp4.name}` ({size_mb:.2f} MB)")
-    pub_mode = "LinkedIn API" if _is_api_publish_ready(platform) else "Manual Posting"
-    meta_lines.append(f"**Publishing:** {pub_mode}")
+    meta_lines.append(f"**Publishing:** {_publishing_mode_label(platform)}")
     if pstate.external_post_url:
         meta_lines.append(f"**Live Post:** {pstate.external_post_url}")
     if status_note:
@@ -509,14 +522,26 @@ async def _handle_approve(interaction: discord.Interaction, edition: WeeklyVideo
         return
 
     try:
-        title = f"Open Neuromorphic Weekly Top Papers ({edition.edition_id})"
-        video_urn, _, post_url = await publish_linkedin_video(
-            mp4_path=Path(pstate.rendered_mp4_path),
-            commentary=pstate.caption_text or title,
-            title=title,
-        )
+        if platform == "linkedin":
+            title = f"Open Neuromorphic Weekly Top Papers ({edition.edition_id})"
+            asset_id, _, post_url = await publish_linkedin_video(
+                mp4_path=Path(pstate.rendered_mp4_path),
+                commentary=pstate.caption_text or title,
+                title=title,
+            )
+        elif platform == "youtube":
+            fallback_title = f"Top Neuromorphic Papers ({edition.edition_id}) | Open Neuromorphic #Shorts"
+            yt_title, yt_desc = parse_youtube_caption(pstate.caption_text or "", fallback_title=fallback_title)
+            asset_id, post_url = await publish_youtube_short(
+                mp4_path=Path(pstate.rendered_mp4_path),
+                title=yt_title,
+                description=yt_desc,
+            )
+        else:
+            raise ValueError(f"Automated API publishing is not implemented for `{platform}`.")
+
         pstate.status = "published"
-        pstate.external_asset_urn = video_urn
+        pstate.external_asset_urn = asset_id
         pstate.external_post_url = post_url
         pstate.published_at = datetime.now(timezone.utc).isoformat()
         pstate.error_message = None
@@ -533,7 +558,10 @@ async def _handle_approve(interaction: discord.Interaction, edition: WeeklyVideo
         await _update_starter_message(
             interaction.guild, edition, platform, export=export, actor_mention=interaction.user.mention
         )
-        await interaction.followup.send(f"🎉 Published edition `{edition.edition_id}` to LinkedIn!\n{post_url}", ephemeral=True)
+        await interaction.followup.send(
+            f"🎉 Published edition `{edition.edition_id}` to {_platform_display(platform)}!\n{post_url}",
+            ephemeral=True,
+        )
     except Exception as e:
         logger.exception(f"Failed publishing {edition.edition_id} ({platform}): {e}")
         pstate.error_message = str(e)

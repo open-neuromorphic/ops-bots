@@ -103,6 +103,14 @@ CALENDAR_SCOPES: list[str] = ["https://www.googleapis.com/auth/calendar.events"]
 CALENDAR_TOKEN_FILE: str = str(SECRETS_DIR / "token_calendar.json")
 CALENDAR_ID: str = get_conf("google.calendar_id", "primary")
 
+YOUTUBE_SCOPES: list[str] = [
+    "https://www.googleapis.com/auth/youtube.upload",
+    "https://www.googleapis.com/auth/youtube.readonly",
+]
+YOUTUBE_TOKEN_FILE: str = str(SECRETS_DIR / "token_youtube.json")
+YOUTUBE_PRIVACY_STATUS: str = str(get_conf("social_publishing.youtube_privacy_status", "public"))
+YOUTUBE_CATEGORY_ID: str = str(get_conf("social_publishing.youtube_category_id", "28"))
+
 FATHOM_BASE_URL: str = "https://api.fathom.ai/external/v1"
 FATHOM_EXCLUDED_RECORDING_IDS: list[str] = []
 FIREFLIES_API_URL: str = "https://api.fireflies.ai/graphql"

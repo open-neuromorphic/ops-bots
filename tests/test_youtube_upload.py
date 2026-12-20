@@ -1,0 +1,154 @@
+import asyncio
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
+import discord
+import pytest
+from googleapiclient.errors import HttpError
+
+import config
+from cogs.social_publishing import (
+    SocialReviewButton,
+    build_review_embed,
+    build_review_view,
+    social_editions_store,
+)
+from models.social import PlatformPublishState, WeeklyVideoEdition
+from services import youtube
+
+
+def test_parse_youtube_caption_extracts_title_and_description():
+    title, desc = youtube.parse_youtube_caption(
+        "Title: Top 5 Neuromorphic Papers #Shorts\n\nLine 1\nLine 2",
+        fallback_title="Fallback",
+    )
+    assert title == "Top 5 Neuromorphic Papers #Shorts"
+    assert desc == "Line 1\nLine 2"
+
+    fb_title, fb_desc = youtube.parse_youtube_caption("Just description text", fallback_title="Fallback #Shorts")
+    assert fb_title == "Fallback #Shorts"
+    assert fb_desc == "Just description text"
+
+    long_title, long_desc = youtube.parse_youtube_caption(
+        f"Title: {'A' * 150}\n\n{'B' * 5500}", fallback_title="FB"
+    )
+    assert len(long_title) == youtube.YOUTUBE_TITLE_LIMIT
+    assert len(long_desc) == youtube.YOUTUBE_DESCRIPTION_LIMIT
+
+
+def test_is_youtube_configured_and_publish_resumable_upload_with_retry(tmp_path, monkeypatch):
+    tok_path = tmp_path / "token_youtube.json"
+    monkeypatch.setattr(config, "YOUTUBE_TOKEN_FILE", str(tok_path))
+    monkeypatch.setattr(config, "YOUTUBE_PRIVACY_STATUS", "public")
+    monkeypatch.setattr(config, "YOUTUBE_CATEGORY_ID", "28")
+
+    assert youtube.is_youtube_configured() is False
+    tok_path.write_text("{}", encoding="utf-8")
+    assert youtube.is_youtube_configured() is True
+
+    mp4 = tmp_path / "short.mp4"
+    mp4.write_bytes(b"FAKE_MP4_DATA")
+
+    err_503 = HttpError(MagicMock(status=503, reason="Service Unavailable"), b"busy")
+    mock_req = MagicMock()
+    mock_req.next_chunk.side_effect = [err_503, (None, {"id": "ytAbc12345"})]
+
+    mock_videos = MagicMock()
+    mock_videos.insert.return_value = mock_req
+    mock_service = MagicMock()
+    mock_service.videos.return_value = mock_videos
+    mock_creds = MagicMock(valid=True)
+
+    with patch("services.youtube.google_api_utils.get_credentials", return_value=mock_creds), \
+         patch("services.youtube.build", return_value=mock_service), \
+         patch("services.youtube.time.sleep"):
+        vid, url = asyncio.run(
+            youtube.publish_youtube_short(mp4, title="Top 5 #Shorts", description="Desc")
+        )
+
+    assert vid == "ytAbc12345"
+    assert url == "https://youtube.com/shorts/ytAbc12345"
+    insert_kwargs = mock_videos.insert.call_args.kwargs
+    assert insert_kwargs["body"]["status"]["privacyStatus"] == "public"
+    assert insert_kwargs["body"]["status"]["selfDeclaredMadeForKids"] is False
+    assert insert_kwargs["body"]["snippet"]["categoryId"] == "28"
+
+    with pytest.raises(ValueError, match="Invalid YouTube privacy_status"):
+        asyncio.run(youtube.publish_youtube_short(mp4, title="T", description="D", privacy_status="friends"))
+
+
+def test_discord_hitl_youtube_approve_publishes_via_api_and_prevents_double_publish(tmp_path, monkeypatch):
+    tok_path = tmp_path / "token_youtube.json"
+    tok_path.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(config, "STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setattr(config, "YOUTUBE_TOKEN_FILE", str(tok_path))
+    monkeypatch.setattr(config, "YOUTUBE_PRIVACY_STATUS", "unlisted")
+
+    mp4 = tmp_path / "2026-12-15_youtube.mp4"
+    mp4.write_bytes(b"MP4")
+    edition = WeeklyVideoEdition(
+        edition_id="2026-12-15",
+        created_at="2026-12-15T21:05:00+00:00",
+        overall_status="pending_approval",
+        top5_export_path=str(tmp_path / "missing.json"),
+        featured_arxiv_ids=["2612.00010"],
+        platforms={
+            "youtube": PlatformPublishState(
+                status="pending_approval",
+                rendered_mp4_path=str(mp4),
+                caption_text="Title: Top 5 Neuromorphic Papers #Shorts\n\nBody copy",
+                review_starter_message_id=501,
+            )
+        },
+    )
+    social_editions_store.put("2026-12-15", edition)
+
+    embed = build_review_embed(edition, "youtube")
+    assert "YouTube API (unlisted)" in embed.description
+
+    starter_msg = MagicMock(edit=AsyncMock())
+    parent_chan = MagicMock(spec=discord.TextChannel)
+    parent_chan.fetch_message = AsyncMock(return_value=starter_msg)
+
+    def _make_inter():
+        inter = MagicMock()
+        member = MagicMock(spec=discord.Member)
+        member.guild_permissions.administrator = True
+        member.roles = []
+        member.mention = "<@1>"
+        inter.user = member
+        inter.guild = MagicMock(spec=discord.Guild)
+        inter.message = MagicMock(edit=AsyncMock())
+        inter.response.defer = AsyncMock()
+        inter.response.send_message = AsyncMock()
+        inter.followup.send = AsyncMock()
+        return inter
+
+    async def _run():
+        view = build_review_view("2026-12-15", "youtube")
+        assert view.children[0].label == "✅ Approve & Publish"
+
+        btn = SocialReviewButton("approve", "2026-12-15", "youtube", "✅ Approve & Publish", discord.ButtonStyle.success)
+        i1 = _make_inter()
+        with patch(
+            "cogs.social_publishing.publish_youtube_short",
+            AsyncMock(return_value=("yt999", "https://youtube.com/shorts/yt999")),
+        ) as mock_pub, \
+             patch("cogs.social_publishing.resolve_text_channel", return_value=parent_chan):
+            await btn.callback(i1)
+            assert mock_pub.await_count == 1
+            assert mock_pub.await_args.kwargs["title"] == "Top 5 Neuromorphic Papers #Shorts"
+            assert mock_pub.await_args.kwargs["description"] == "Body copy"
+
+            # Second click is rejected as already published
+            i2 = _make_inter()
+            await btn.callback(i2)
+            assert mock_pub.await_count == 1
+            assert "already published" in i2.followup.send.await_args.args[0].lower()
+
+    asyncio.run(_run())
+
+    saved = social_editions_store.get("2026-12-15")
+    assert saved.overall_status == "published"
+    assert saved.platforms["youtube"].external_asset_urn == "yt999"
+    assert saved.platforms["youtube"].external_post_url == "https://youtube.com/shorts/yt999"
+    assert "https://youtube.com/shorts/yt999" in starter_msg.edit.await_args.kwargs["content"]
