@@ -15,7 +15,12 @@ from discord.ext import commands, tasks
 import config
 from models.onr import WeeklyTopPapersExport
 from models.social import PlatformPublishState, VideoRenderResult, WeeklyVideoEdition, compute_overall_status
-from pipeline.video.caption import LINKEDIN_MAX_CHARS, YOUTUBE_MAX_CHARS, build_caption_for_platform
+from pipeline.video.caption import (
+    LINKEDIN_MAX_CHARS,
+    YOUTUBE_MAX_CHARS,
+    build_caption_for_platform,
+    build_youtube_vote_comment,
+)
 from pipeline.video.formats import FORMATS
 from pipeline.video.renderer import render_video_edition_async
 from pipeline.video.slides_common import fmt_window
@@ -25,6 +30,7 @@ from services.youtube import (
     apply_youtube_short_thumbnail,
     is_youtube_configured,
     parse_youtube_caption,
+    post_youtube_comment,
     publish_youtube_short,
 )
 from utils.checks import has_any_clearance, require_any_clearance, resolve_member
@@ -37,6 +43,7 @@ MAX_DISCORD_VIDEO_BYTES = 19 * 1024 * 1024
 MESSAGE_EDIT_TIMEOUT_SECONDS = 15.0
 API_PUBLISH_TIMEOUT_SECONDS = 300.0
 THUMBNAIL_APPLY_TIMEOUT_SECONDS = 150.0
+COMMENT_POST_TIMEOUT_SECONDS = 30.0
 social_editions_store = TypedStateStore(WeeklyVideoEdition, "social_editions")
 
 _edition_locks: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Lock]] = WeakKeyDictionary()
@@ -390,7 +397,11 @@ class SocialReviewButton(
             )
             return
 
-        await interaction.response.defer(ephemeral=True)
+        # Type 6 silent component defer for approve allows public success followup AND ephemeral error followups.
+        if self.action == "approve":
+            await interaction.response.defer()
+        else:
+            await interaction.response.defer(ephemeral=True)
 
         async with lock:
             edition = await social_editions_store.get_async(self.edition_id)
@@ -506,7 +517,7 @@ class MarkPostedModal(discord.ui.Modal, title="Mark Video as Manually Posted"):
                 ephemeral=True,
             )
 
-        await interaction.response.defer(ephemeral=True)
+        await interaction.response.defer()
 
         async with lock:
             edition = await social_editions_store.get_async(self.edition_id)
@@ -546,8 +557,8 @@ class MarkPostedModal(discord.ui.Modal, title="Mark Video as Manually Posted"):
             )
             url_line = f"\n{raw_url}" if raw_url else ""
             await interaction.followup.send(
-                f"✅ Marked edition `{self.edition_id}` ({self.platform}) as posted!{url_line}",
-                ephemeral=True,
+                f"✅ **Edition `{self.edition_id}` ({_platform_display(self.platform)}) marked as posted** by {interaction.user.mention}!{url_line}",
+                ephemeral=False,
             )
 
 
@@ -589,7 +600,7 @@ async def _handle_approve(interaction: discord.Interaction, edition: WeeklyVideo
         else:
             raise ValueError(f"Automated API publishing is not implemented for `{platform}`.")
 
-        # Persist published state immediately before optional thumbnail step so retries never double-upload.
+        # Persist published state immediately before optional post-publish steps so retries never double-upload.
         pstate.status = "published"
         pstate.external_asset_urn = asset_id
         pstate.external_post_url = post_url
@@ -598,7 +609,9 @@ async def _handle_approve(interaction: discord.Interaction, edition: WeeklyVideo
         edition.overall_status = compute_overall_status(edition.platforms)
         await social_editions_store.put_async(edition.edition_id, edition)
 
-        thumb_note = ""
+        export = await _load_export_optional(edition)
+        extra_notes: list[str] = []
+
         if platform == "youtube":
             thumb_path = await asyncio.to_thread(_resolve_slide1_thumbnail, pstate, platform)
             if thumb_path:
@@ -607,16 +620,26 @@ async def _handle_approve(interaction: discord.Interaction, edition: WeeklyVideo
                         apply_youtube_short_thumbnail(asset_id, thumb_path),
                         timeout=THUMBNAIL_APPLY_TIMEOUT_SECONDS,
                     )
-                    thumb_note = f"🖼️ {thumb_msg}" if ok else f"⚠️ {thumb_msg}"
+                    extra_notes.append(f"🖼️ {thumb_msg}" if ok else f"⚠️ {thumb_msg}")
                 except Exception as thumb_err:
                     logger.warning(f"Thumbnail application failed for YouTube Short {asset_id}: {thumb_err}")
-                    thumb_note = f"⚠️ Video published, but custom thumbnail failed: `{thumb_err}`"
+                    extra_notes.append(f"⚠️ Video published, but custom thumbnail failed: `{thumb_err}`")
+
+            try:
+                comment_body = build_youtube_vote_comment(export)
+                c_ok, c_msg = await asyncio.wait_for(
+                    post_youtube_comment(asset_id, comment_body),
+                    timeout=COMMENT_POST_TIMEOUT_SECONDS,
+                )
+                extra_notes.append(f"💬 {c_msg}" if c_ok else f"⚠️ {c_msg}")
+            except Exception as comm_err:
+                logger.warning(f"Auto-comment failed for YouTube Short {asset_id}: {comm_err}")
+                extra_notes.append(f"⚠️ Video published, but voting comment failed: `{comm_err}`")
 
         status_note = f"✅ Approved & published by {interaction.user.mention}."
-        if thumb_note:
-            status_note = f"{status_note}\n{thumb_note}"
+        if extra_notes:
+            status_note = "\n".join([status_note, *extra_notes])
 
-        export = await _load_export_optional(edition)
         if interaction.message:
             try:
                 embed = build_review_embed(edition, platform, export=export, status_note=status_note)
@@ -630,10 +653,13 @@ async def _handle_approve(interaction: discord.Interaction, edition: WeeklyVideo
         await _update_starter_message(
             interaction.guild, edition, platform, export=export, actor_mention=interaction.user.mention
         )
-        followup_msg = f"🎉 Published edition `{edition.edition_id}` to {_platform_display(platform)}!\n{post_url}"
-        if thumb_note:
-            followup_msg += f"\n{thumb_note}"
-        await interaction.followup.send(followup_msg, ephemeral=True)
+        followup_msg = (
+            f"🎉 **Published edition `{edition.edition_id}` to {_platform_display(platform)}!** "
+            f"(approved by {interaction.user.mention})\n{post_url}"
+        )
+        if extra_notes:
+            followup_msg += "\n" + "\n".join(extra_notes)
+        await interaction.followup.send(followup_msg, ephemeral=False)
     except Exception as e:
         logger.exception(f"Failed publishing {edition.edition_id} ({platform}): {e}")
         pstate.error_message = str(e)

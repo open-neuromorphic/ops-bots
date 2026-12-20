@@ -131,6 +131,28 @@ def build_youtube_post(
     )
 
 
+def build_youtube_vote_comment(
+    export: WeeklyTopPapersExport | dict | None = None,
+    discord_url: str | None = None,
+) -> str:
+    """Builds the owner's top-level YouTube Shorts comment inviting viewers to vote on Discord."""
+    invite_url = (discord_url or config.DISCORD_INVITE_URL).strip()
+    raw = (
+        export.model_dump()
+        if isinstance(export, WeeklyTopPapersExport)
+        else (dict(export) if isinstance(export, dict) else {})
+    )
+    feed_chan, disc_chan, disc_duration = channel_copy(raw)
+    disc_suffix = f" in #{disc_chan}" if disc_chan != feed_chan else ""
+    return (
+        "🔥 Want to vote on next week's Top 5 neuromorphic papers or discuss any of these preprints?\n\n"
+        f"Join the Open Neuromorphic Discord: {invite_url}\n"
+        f"• React 🔥 in #{feed_chan} on daily open-access arXiv drops\n"
+        f"• React 💬 on any paper to open a {disc_duration} discussion thread{disc_suffix}\n\n"
+        "Which paper from this week's list are you most excited about? 👇"
+    )
+
+
 def build_caption_for_platform(
     platform: str,
     export: WeeklyTopPapersExport,

@@ -20,6 +20,8 @@ logger = logging.getLogger(__name__)
 VALID_PRIVACY_STATUSES = ("public", "unlisted", "private")
 YOUTUBE_TITLE_LIMIT = 100
 YOUTUBE_DESCRIPTION_LIMIT = 5000
+YOUTUBE_COMMENT_LIMIT = 10000
+YOUTUBE_COMMENT_SCOPE = "https://www.googleapis.com/auth/youtube.force-ssl"
 RETRIABLE_HTTP_STATUSES = (500, 502, 503, 504)
 DEFAULT_HTTP_TIMEOUT_SECONDS = 60
 DEFAULT_SHORTS_TAGS = (
@@ -72,7 +74,7 @@ def _build_youtube_client(creds):
     return build("youtube", "v3", http=authed_http, cache_discovery=False)
 
 
-def _load_youtube_service():
+def _load_youtube_creds():
     creds = google_api_utils.get_credentials(
         config.YOUTUBE_TOKEN_FILE, config.YOUTUBE_SCOPES, allow_interactive=False
     )
@@ -80,7 +82,11 @@ def _load_youtube_service():
         raise YouTubeAPIError(
             "YouTube OAuth credentials missing or invalid. Run 'python ops/auth_youtube.py' to re-authenticate."
         )
-    return _build_youtube_client(creds)
+    return creds
+
+
+def _load_youtube_service():
+    return _build_youtube_client(_load_youtube_creds())
 
 
 def get_authenticated_channel_info() -> dict[str, str]:
@@ -167,6 +173,55 @@ def _apply_thumbnail_after_processing_sync(
     if processed:
         return True, f"Custom thumbnail set (`{thumbnail_path.name}`)."
     return True, f"Custom thumbnail uploaded (`{thumbnail_path.name}`), though video processing was still `{proc_state}`."
+
+
+def _post_youtube_comment_sync(
+    video_id: str,
+    comment_text: str,
+    service=None,
+) -> tuple[bool, str]:
+    text = (comment_text or "").strip()
+    if not text:
+        return False, "Skipped empty YouTube comment."
+    if len(text) > YOUTUBE_COMMENT_LIMIT:
+        text = text[: YOUTUBE_COMMENT_LIMIT - 1].rstrip() + "…"
+
+    if service is None:
+        creds = _load_youtube_creds()
+        if hasattr(creds, "has_scopes") and not creds.has_scopes([YOUTUBE_COMMENT_SCOPE]):
+            return (
+                False,
+                "Comment skipped: token lacks `youtube.force-ssl` scope — re-run `python ops/auth_youtube.py` once to enable auto-comments.",
+            )
+        yt = _build_youtube_client(creds)
+    else:
+        yt = service
+
+    body = {
+        "snippet": {
+            "videoId": video_id,
+            "topLevelComment": {
+                "snippet": {
+                    "textOriginal": text,
+                }
+            },
+        }
+    }
+    try:
+        resp = yt.commentThreads().insert(part="snippet", body=body).execute()
+    except HttpError as err:
+        status_code = getattr(err.resp, "status", None)
+        logger.warning(f"Failed to post YouTube comment on {video_id} (HTTP {status_code}): {err}")
+        if status_code in (401, 403):
+            return (
+                False,
+                f"Comment failed (HTTP {status_code}) — verify `youtube.force-ssl` scope via `python ops/auth_youtube.py` and that comments are enabled.",
+            )
+        return False, f"Comment failed (HTTP {status_code})."
+
+    comment_id = str((resp or {}).get("id") or "").strip()
+    logger.info(f"Posted top-level YouTube comment on {video_id} (id={comment_id})")
+    return True, "Posted Discord voting comment on Short (pin it in YouTube Studio if desired)."
 
 
 def _upload_youtube_short_sync(
@@ -271,3 +326,8 @@ async def apply_youtube_short_thumbnail(
         wait_timeout_seconds,
         poll_interval_seconds,
     )
+
+
+async def post_youtube_comment(video_id: str, comment_text: str) -> tuple[bool, str]:
+    """Posts a top-level comment from the authenticated channel onto a published video."""
+    return await asyncio.to_thread(_post_youtube_comment_sync, video_id, comment_text)

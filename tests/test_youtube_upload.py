@@ -14,10 +14,11 @@ from cogs.social_publishing import (
     social_editions_store,
 )
 from models.social import PlatformPublishState, WeeklyVideoEdition
+from pipeline.video.caption import build_youtube_vote_comment
 from services import youtube
 
 
-def test_parse_youtube_caption_extracts_title_and_description():
+def test_parse_youtube_caption_and_vote_comment():
     title, desc = youtube.parse_youtube_caption(
         "Title: Top 5 Neuromorphic Papers #Shorts\n\nLine 1\nLine 2",
         fallback_title="Fallback",
@@ -34,6 +35,15 @@ def test_parse_youtube_caption_extracts_title_and_description():
     )
     assert len(long_title) == youtube.YOUTUBE_TITLE_LIMIT
     assert len(long_desc) == youtube.YOUTUBE_DESCRIPTION_LIMIT
+
+    comment = build_youtube_vote_comment(
+        {"channel_name": "research-feed", "discussion_channel_name": "research", "discussion_duration_hours": 168},
+        discord_url="https://discord.gg/Xr5jzTQSpC",
+    )
+    assert "https://discord.gg/Xr5jzTQSpC" in comment
+    assert "#research-feed" in comment
+    assert "#research" in comment
+    assert "7-day" in comment
 
 
 def test_is_youtube_configured_and_publish_resumable_upload_with_retry(tmp_path, monkeypatch):
@@ -101,14 +111,15 @@ def test_apply_youtube_short_thumbnail_waits_for_processing_and_handles_http_err
 
     with patch("services.youtube._load_youtube_service", return_value=mock_service), \
          patch("services.youtube.time.sleep"):
-        ok, msg = asyncio.run(youtube.apply_youtube_short_thumbnail("yt123", thumb, wait_timeout_seconds=30, poll_interval_seconds=0.1))
+        ok, msg = asyncio.run(
+            youtube.apply_youtube_short_thumbnail("yt123", thumb, wait_timeout_seconds=30, poll_interval_seconds=0.1)
+        )
 
     assert ok is True
     assert "00_intro.png" in msg
     assert poll_req.execute.call_count == 2
     assert mock_thumbs.set.call_args.kwargs["videoId"] == "yt123"
 
-    # Graceful non-fatal failure when YouTube returns 403 (e.g. unverified channel)
     poll_req_ok = MagicMock(execute=MagicMock(return_value={"items": [{"processingDetails": {"processingStatus": "succeeded"}}]}))
     mock_videos.list.return_value = poll_req_ok
     mock_thumbs.set.return_value = MagicMock(
@@ -120,7 +131,41 @@ def test_apply_youtube_short_thumbnail_waits_for_processing_and_handles_http_err
     assert "403" in msg_err
 
 
-def test_discord_hitl_youtube_approve_publishes_applies_slide1_thumbnail_and_blocks_double_publish(tmp_path, monkeypatch):
+def test_post_youtube_comment_handles_scope_success_and_http_error():
+    creds_no_scope = MagicMock(valid=True)
+    creds_no_scope.has_scopes.return_value = False
+    with patch("services.youtube._load_youtube_creds", return_value=creds_no_scope):
+        ok_missing, msg_missing = asyncio.run(youtube.post_youtube_comment("yt123", "Vote on Discord!"))
+    assert ok_missing is False
+    assert "youtube.force-ssl" in msg_missing
+
+    creds_ok = MagicMock(valid=True)
+    creds_ok.has_scopes.return_value = True
+    mock_threads = MagicMock()
+    mock_threads.insert.return_value = MagicMock(execute=MagicMock(return_value={"id": "c_abc"}))
+    mock_service = MagicMock()
+    mock_service.commentThreads.return_value = mock_threads
+
+    with patch("services.youtube._load_youtube_creds", return_value=creds_ok), \
+         patch("services.youtube._build_youtube_client", return_value=mock_service):
+        ok, msg = asyncio.run(youtube.post_youtube_comment("yt123", "Vote on Discord!"))
+    assert ok is True
+    assert "Discord voting comment" in msg
+    body = mock_threads.insert.call_args.kwargs["body"]
+    assert body["snippet"]["videoId"] == "yt123"
+    assert body["snippet"]["topLevelComment"]["snippet"]["textOriginal"] == "Vote on Discord!"
+
+    mock_threads.insert.return_value = MagicMock(
+        execute=MagicMock(side_effect=HttpError(MagicMock(status=403, reason="Forbidden"), b"disabled"))
+    )
+    with patch("services.youtube._load_youtube_creds", return_value=creds_ok), \
+         patch("services.youtube._build_youtube_client", return_value=mock_service):
+        ok_err, msg_err = asyncio.run(youtube.post_youtube_comment("yt123", "Vote on Discord!"))
+    assert ok_err is False
+    assert "403" in msg_err
+
+
+def test_discord_hitl_youtube_approve_publishes_publicly_applies_thumbnail_and_posts_comment(tmp_path, monkeypatch):
     tok_path = tmp_path / "token_youtube.json"
     tok_path.write_text("{}", encoding="utf-8")
     monkeypatch.setattr(config, "STATE_DIR", str(tmp_path / "state"))
@@ -187,17 +232,29 @@ def test_discord_hitl_youtube_approve_publishes_applies_slide1_thumbnail_and_blo
                  "cogs.social_publishing.apply_youtube_short_thumbnail",
                  AsyncMock(return_value=(True, "Custom thumbnail set (`00_intro.png`).")),
              ) as mock_thumb, \
+             patch(
+                 "cogs.social_publishing.post_youtube_comment",
+                 AsyncMock(return_value=(True, "Posted Discord voting comment on Short.")),
+             ) as mock_comment, \
              patch("cogs.social_publishing.resolve_text_channel", return_value=parent_chan):
             await btn.callback(i1)
             assert mock_pub.await_count == 1
-            assert mock_pub.await_args.kwargs["title"] == "Top 5 Neuromorphic Papers #Shorts"
-            assert mock_pub.await_args.kwargs["description"] == "Body copy"
             mock_thumb.assert_awaited_once_with("yt999", intro_png)
-            assert "00_intro.png" in i1.followup.send.await_args.args[0]
+            mock_comment.assert_awaited_once()
+            assert mock_comment.await_args.args[0] == "yt999"
+            assert config.DISCORD_INVITE_URL in mock_comment.await_args.args[1]
+
+            i1.response.defer.assert_awaited_once_with()
+            followup_text = i1.followup.send.await_args.args[0]
+            assert i1.followup.send.await_args.kwargs["ephemeral"] is False
+            assert "<@1>" in followup_text
+            assert "00_intro.png" in followup_text
+            assert "Discord voting comment" in followup_text
 
             i2 = _make_inter()
             await btn.callback(i2)
             assert mock_pub.await_count == 1
+            assert i2.followup.send.await_args.kwargs["ephemeral"] is True
             assert "already published" in i2.followup.send.await_args.args[0].lower()
 
     asyncio.run(_run())

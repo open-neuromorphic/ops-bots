@@ -106,6 +106,7 @@ CALENDAR_ID: str = get_conf("google.calendar_id", "primary")
 YOUTUBE_SCOPES: list[str] = [
     "https://www.googleapis.com/auth/youtube.upload",
     "https://www.googleapis.com/auth/youtube.readonly",
+    "https://www.googleapis.com/auth/youtube.force-ssl",
 ]
 YOUTUBE_TOKEN_FILE: str = str(SECRETS_DIR / "token_youtube.json")
 YOUTUBE_PRIVACY_STATUS: str = str(get_conf("social_publishing.youtube_privacy_status", "public"))
