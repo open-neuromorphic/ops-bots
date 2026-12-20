@@ -29,6 +29,8 @@ logger = logging.getLogger(__name__)
 
 SOCIAL_ALLOWED_ROLES = ("ec_admin", "volunteer_content", "volunteer_technical")
 MAX_DISCORD_VIDEO_BYTES = 19 * 1024 * 1024
+MESSAGE_EDIT_TIMEOUT_SECONDS = 15.0
+API_PUBLISH_TIMEOUT_SECONDS = 300.0
 social_editions_store = TypedStateStore(WeeklyVideoEdition, "social_editions")
 
 _edition_locks: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Lock]] = WeakKeyDictionary()
@@ -167,9 +169,15 @@ async def _update_starter_message(
     if not parent_chan or not hasattr(parent_chan, "fetch_message"):
         return
     try:
-        starter_msg = await parent_chan.fetch_message(pstate.review_starter_message_id)
-        await starter_msg.edit(
-            content=_build_starter_content(edition, platform, export=export, actor_mention=actor_mention)
+        starter_msg = await asyncio.wait_for(
+            parent_chan.fetch_message(pstate.review_starter_message_id),
+            timeout=MESSAGE_EDIT_TIMEOUT_SECONDS,
+        )
+        await asyncio.wait_for(
+            starter_msg.edit(
+                content=_build_starter_content(edition, platform, export=export, actor_mention=actor_mention)
+            ),
+            timeout=MESSAGE_EDIT_TIMEOUT_SECONDS,
         )
     except Exception as e:
         logger.debug(f"Could not update review starter message {pstate.review_starter_message_id}: {e}")
@@ -410,13 +418,15 @@ class EditCaptionModal(discord.ui.Modal, title="Edit Social Post Caption"):
                 ephemeral=True,
             )
 
+        await interaction.response.defer(ephemeral=True)
+
         async with lock:
             edition = await social_editions_store.get_async(self.edition_id)
             if not edition or self.platform not in edition.platforms:
-                return await interaction.response.send_message("❌ Edition no longer exists.", ephemeral=True)
+                return await interaction.followup.send("❌ Edition no longer exists.", ephemeral=True)
             pstate = edition.platforms[self.platform]
             if pstate.status == "published":
-                return await interaction.response.send_message("⚠️ Already published.", ephemeral=True)
+                return await interaction.followup.send("⚠️ Already published.", ephemeral=True)
 
             pstate.caption_text = (self.caption_input.value or "").strip()
             await social_editions_store.put_async(self.edition_id, edition)
@@ -430,11 +440,14 @@ class EditCaptionModal(discord.ui.Modal, title="Edit Social Post Caption"):
                         export=export,
                         status_note=f"✏️ Caption edited by {interaction.user.mention}.",
                     )
-                    await self.source_message.edit(embed=embed)
+                    await asyncio.wait_for(
+                        self.source_message.edit(embed=embed),
+                        timeout=MESSAGE_EDIT_TIMEOUT_SECONDS,
+                    )
                 except Exception as e:
                     logger.debug(f"Could not edit review message after caption edit: {e}")
 
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 f"✅ Updated `{self.platform}` caption for edition `{self.edition_id}` ({len(pstate.caption_text)} chars).",
                 ephemeral=True,
             )
@@ -468,13 +481,15 @@ class MarkPostedModal(discord.ui.Modal, title="Mark Video as Manually Posted"):
                 ephemeral=True,
             )
 
+        await interaction.response.defer(ephemeral=True)
+
         async with lock:
             edition = await social_editions_store.get_async(self.edition_id)
             if not edition or self.platform not in edition.platforms:
-                return await interaction.response.send_message("❌ Edition no longer exists.", ephemeral=True)
+                return await interaction.followup.send("❌ Edition no longer exists.", ephemeral=True)
             pstate = edition.platforms[self.platform]
             if pstate.status == "published":
-                return await interaction.response.send_message("⚠️ Already marked as posted.", ephemeral=True)
+                return await interaction.followup.send("⚠️ Already marked as posted.", ephemeral=True)
 
             pstate.status = "published"
             pstate.published_at = datetime.now(timezone.utc).isoformat()
@@ -492,8 +507,11 @@ class MarkPostedModal(discord.ui.Modal, title="Mark Video as Manually Posted"):
                         export=export,
                         status_note=f"✅ Marked as manually posted by {interaction.user.mention}.",
                     )
-                    await self.source_message.edit(
-                        embed=embed, view=build_review_view(self.edition_id, self.platform, disabled=True)
+                    await asyncio.wait_for(
+                        self.source_message.edit(
+                            embed=embed, view=build_review_view(self.edition_id, self.platform, disabled=True)
+                        ),
+                        timeout=MESSAGE_EDIT_TIMEOUT_SECONDS,
                     )
                 except Exception as e:
                     logger.debug(f"Could not edit review message after marking posted: {e}")
@@ -502,7 +520,7 @@ class MarkPostedModal(discord.ui.Modal, title="Mark Video as Manually Posted"):
                 interaction.guild, edition, self.platform, export=export, actor_mention=interaction.user.mention
             )
             url_line = f"\n{raw_url}" if raw_url else ""
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 f"✅ Marked edition `{self.edition_id}` ({self.platform}) as posted!{url_line}",
                 ephemeral=True,
             )
@@ -524,18 +542,24 @@ async def _handle_approve(interaction: discord.Interaction, edition: WeeklyVideo
     try:
         if platform == "linkedin":
             title = f"Open Neuromorphic Weekly Top Papers ({edition.edition_id})"
-            asset_id, _, post_url = await publish_linkedin_video(
-                mp4_path=Path(pstate.rendered_mp4_path),
-                commentary=pstate.caption_text or title,
-                title=title,
+            asset_id, _, post_url = await asyncio.wait_for(
+                publish_linkedin_video(
+                    mp4_path=Path(pstate.rendered_mp4_path),
+                    commentary=pstate.caption_text or title,
+                    title=title,
+                ),
+                timeout=API_PUBLISH_TIMEOUT_SECONDS,
             )
         elif platform == "youtube":
             fallback_title = f"Top Neuromorphic Papers ({edition.edition_id}) | Open Neuromorphic #Shorts"
             yt_title, yt_desc = parse_youtube_caption(pstate.caption_text or "", fallback_title=fallback_title)
-            asset_id, post_url = await publish_youtube_short(
-                mp4_path=Path(pstate.rendered_mp4_path),
-                title=yt_title,
-                description=yt_desc,
+            asset_id, post_url = await asyncio.wait_for(
+                publish_youtube_short(
+                    mp4_path=Path(pstate.rendered_mp4_path),
+                    title=yt_title,
+                    description=yt_desc,
+                ),
+                timeout=API_PUBLISH_TIMEOUT_SECONDS,
             )
         else:
             raise ValueError(f"Automated API publishing is not implemented for `{platform}`.")
@@ -550,10 +574,16 @@ async def _handle_approve(interaction: discord.Interaction, edition: WeeklyVideo
 
         export = await _load_export_optional(edition)
         if interaction.message:
-            embed = build_review_embed(
-                edition, platform, export=export, status_note=f"✅ Approved & published by {interaction.user.mention}."
-            )
-            await interaction.message.edit(embed=embed, view=build_review_view(edition.edition_id, platform, disabled=True))
+            try:
+                embed = build_review_embed(
+                    edition, platform, export=export, status_note=f"✅ Approved & published by {interaction.user.mention}."
+                )
+                await asyncio.wait_for(
+                    interaction.message.edit(embed=embed, view=build_review_view(edition.edition_id, platform, disabled=True)),
+                    timeout=MESSAGE_EDIT_TIMEOUT_SECONDS,
+                )
+            except Exception as edit_err:
+                logger.debug(f"Could not edit review message after publish: {edit_err}")
 
         await _update_starter_message(
             interaction.guild, edition, platform, export=export, actor_mention=interaction.user.mention
@@ -611,10 +641,16 @@ async def _handle_reject(interaction: discord.Interaction, edition: WeeklyVideoE
 
     export = await _load_export_optional(edition)
     if interaction.message:
-        embed = build_review_embed(
-            edition, platform, export=export, status_note=f"❌ Rejected / skipped by {interaction.user.mention}."
-        )
-        await interaction.message.edit(embed=embed, view=build_review_view(edition.edition_id, platform, disabled=True))
+        try:
+            embed = build_review_embed(
+                edition, platform, export=export, status_note=f"❌ Rejected / skipped by {interaction.user.mention}."
+            )
+            await asyncio.wait_for(
+                interaction.message.edit(embed=embed, view=build_review_view(edition.edition_id, platform, disabled=True)),
+                timeout=MESSAGE_EDIT_TIMEOUT_SECONDS,
+            )
+        except Exception as edit_err:
+            logger.debug(f"Could not edit review message after reject: {edit_err}")
 
     await _update_starter_message(
         interaction.guild, edition, platform, export=export, actor_mention=interaction.user.mention

@@ -6,6 +6,8 @@ import time
 from pathlib import Path
 from typing import Sequence
 
+import google_auth_httplib2
+import httplib2
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaFileUpload
@@ -19,6 +21,7 @@ VALID_PRIVACY_STATUSES = ("public", "unlisted", "private")
 YOUTUBE_TITLE_LIMIT = 100
 YOUTUBE_DESCRIPTION_LIMIT = 5000
 RETRIABLE_HTTP_STATUSES = (500, 502, 503, 504)
+DEFAULT_HTTP_TIMEOUT_SECONDS = 60
 DEFAULT_SHORTS_TAGS = (
     "Shorts",
     "NeuromorphicComputing",
@@ -62,12 +65,19 @@ def parse_youtube_caption(caption_text: str, fallback_title: str) -> tuple[str, 
     return title, description
 
 
+def _build_youtube_client(creds):
+    authed_http = google_auth_httplib2.AuthorizedHttp(
+        creds, http=httplib2.Http(timeout=DEFAULT_HTTP_TIMEOUT_SECONDS)
+    )
+    return build("youtube", "v3", http=authed_http, cache_discovery=False)
+
+
 def get_authenticated_channel_info() -> dict[str, str]:
     """Fetches the authenticated YouTube channel's title, customUrl, and ID."""
     creds = google_api_utils.get_credentials(
         config.YOUTUBE_TOKEN_FILE, config.YOUTUBE_SCOPES, allow_interactive=False
     )
-    service = build("youtube", "v3", credentials=creds)
+    service = _build_youtube_client(creds)
     resp = service.channels().list(part="snippet", mine=True).execute()
     items = resp.get("items") or []
     if not items:
@@ -103,7 +113,7 @@ def _upload_youtube_short_sync(
             "YouTube OAuth credentials missing or invalid. Run 'python ops/auth_youtube.py' to re-authenticate."
         )
 
-    service = build("youtube", "v3", credentials=creds)
+    service = _build_youtube_client(creds)
     body = {
         "snippet": {
             "title": title[:YOUTUBE_TITLE_LIMIT],

@@ -1,5 +1,4 @@
 import asyncio
-from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 import discord
 import pytest
@@ -7,7 +6,9 @@ from googleapiclient.errors import HttpError
 
 import config
 from cogs.social_publishing import (
+    EditCaptionModal,
     SocialReviewButton,
+    _get_edition_lock,
     build_review_embed,
     build_review_view,
     social_editions_store,
@@ -139,7 +140,6 @@ def test_discord_hitl_youtube_approve_publishes_via_api_and_prevents_double_publ
             assert mock_pub.await_args.kwargs["title"] == "Top 5 Neuromorphic Papers #Shorts"
             assert mock_pub.await_args.kwargs["description"] == "Body copy"
 
-            # Second click is rejected as already published
             i2 = _make_inter()
             await btn.callback(i2)
             assert mock_pub.await_count == 1
@@ -152,3 +152,49 @@ def test_discord_hitl_youtube_approve_publishes_via_api_and_prevents_double_publ
     assert saved.platforms["youtube"].external_asset_urn == "yt999"
     assert saved.platforms["youtube"].external_post_url == "https://youtube.com/shorts/yt999"
     assert "https://youtube.com/shorts/yt999" in starter_msg.edit.await_args.kwargs["content"]
+
+
+def test_edit_caption_modal_defers_before_message_edit_and_releases_lock_on_timeout(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "STATE_DIR", str(tmp_path / "state"))
+    edition = WeeklyVideoEdition(
+        edition_id="2026-12-15",
+        created_at="2026-12-15T21:05:00+00:00",
+        overall_status="pending_approval",
+        top5_export_path=str(tmp_path / "missing.json"),
+        featured_arxiv_ids=["2612.00010"],
+        platforms={"youtube": PlatformPublishState(status="pending_approval", caption_text="Old")},
+    )
+    social_editions_store.put("2026-12-15", edition)
+
+    call_order = []
+
+    async def fake_defer(**kwargs):
+        call_order.append("defer")
+
+    async def slow_edit(**kwargs):
+        call_order.append("edit")
+        raise asyncio.TimeoutError("simulated slow Discord edit")
+
+    async def fake_followup(*args, **kwargs):
+        call_order.append("followup")
+
+    async def _run():
+        src_msg = MagicMock()
+        src_msg.edit = AsyncMock(side_effect=slow_edit)
+
+        inter = MagicMock()
+        inter.user = MagicMock(mention="<@1>")
+        inter.response.defer = AsyncMock(side_effect=fake_defer)
+        inter.response.send_message = AsyncMock()
+        inter.followup.send = AsyncMock(side_effect=fake_followup)
+
+        modal = EditCaptionModal("2026-12-15", "youtube", "Old", src_msg)
+        modal.caption_input._value = "Title: Updated Short #Shorts\n\nNew desc"
+        await modal.on_submit(inter)
+
+        assert call_order == ["defer", "edit", "followup"]
+        inter.response.send_message.assert_not_awaited()
+        assert not _get_edition_lock("2026-12-15", "youtube").locked()
+
+    asyncio.run(_run())
+    assert social_editions_store.get("2026-12-15").platforms["youtube"].caption_text == "Title: Updated Short #Shorts\n\nNew desc"
