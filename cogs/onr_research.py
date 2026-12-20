@@ -14,6 +14,7 @@ from models.onr import ArxivPaper, ONRState
 from pipeline.onr.handoff import generate_engagement_report
 from pipeline.onr.orchestrator import (
     OPEN_ACCESS_POLICY_MSG,
+    backfill_feed_buttons,
     build_paper_embed,
     get_license_display,
     onr_papers_store,
@@ -538,6 +539,25 @@ class ONRResearchCog(commands.GroupCog, group_name="onr", group_description="ONR
             )
         except Exception as e:
             await report_error(interaction, e, "Failed to run manual ONR sync")
+
+    @app_commands.command(
+        name="backfill-buttons",
+        description="Attach Start/Join Discussion buttons and clear old 💬 reactions on existing feed posts (Admin).",
+    )
+    @require_clearance("ec_admin", guild_only=True)
+    async def backfill_buttons(self, interaction: discord.Interaction):
+        try:
+            await interaction.response.defer(ephemeral=True)
+            proposed_n, active_n, failed_n = await backfill_feed_buttons(interaction.guild)
+            await interaction.followup.send(
+                f"✅ Backfilled ONR feed buttons!\n"
+                f"- **{proposed_n}** proposed post(s) updated with `💬 Start Discussion`\n"
+                f"- **{active_n}** active post(s) updated with `💬 Join Discussion`\n"
+                f"- **{failed_n}** skipped/unreachable",
+                ephemeral=True,
+            )
+        except Exception as e:
+            await report_error(interaction, e, "Failed to backfill ONR discussion buttons")
 
     @app_commands.command(
         name="weekly-edition",

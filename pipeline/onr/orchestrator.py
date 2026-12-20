@@ -164,6 +164,62 @@ async def post_paper_to_channel(channel: discord.TextChannel, paper: ArxivPaper)
     return msg
 
 
+async def backfill_feed_buttons(guild: discord.Guild) -> tuple[int, int, int]:
+    """Upgrades existing proposed/active feed posts to use Start/Join Discussion buttons and clears old 💬 reactions."""
+    channel = resolve_text_channel(guild, config.ONR_RESEARCH_CHANNEL)
+    if not channel:
+        raise ValueError(f"ONR feed channel '{config.ONR_RESEARCH_CHANNEL}' not found.")
+
+    disc_chan = resolve_discussion_channel(guild)
+    states = await onr_stats_store.list_by_status_async(["proposed", "active"])
+    proposed_updated = 0
+    active_updated = 0
+    failed = 0
+
+    for state in states:
+        if state.arxiv_id == "latest_paper":
+            continue
+        paper = await onr_papers_store.get_async(state.arxiv_id)
+        if not paper:
+            failed += 1
+            continue
+
+        try:
+            msg = await channel.fetch_message(state.message_id)
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException) as e:
+            logger.debug(f"Backfill could not fetch message {state.message_id} ({state.arxiv_id}): {e}")
+            failed += 1
+            continue
+
+        try:
+            if state.status == "proposed":
+                embed = build_paper_embed(paper, discussion_channel=disc_chan, include_instructions=True)
+                await msg.edit(embed=embed, view=build_paper_view(paper.arxiv_id))
+                proposed_updated += 1
+            elif state.status == "active" and state.thread_id:
+                thread_url = f"https://discord.com/channels/{guild.id}/{state.thread_id}"
+                await msg.edit(view=build_paper_view(paper.arxiv_id, thread_url=thread_url))
+                active_updated += 1
+
+            try:
+                await msg.clear_reaction("💬")
+            except discord.Forbidden:
+                if guild.me:
+                    try:
+                        await msg.remove_reaction("💬", guild.me)
+                    except (discord.Forbidden, discord.NotFound, discord.HTTPException):
+                        pass
+            except (discord.NotFound, discord.HTTPException):
+                pass
+        except (discord.Forbidden, discord.HTTPException) as e:
+            logger.warning(f"Backfill edit failed for {state.arxiv_id}: {e}")
+            failed += 1
+
+        await asyncio.sleep(0.25)
+
+    return proposed_updated, active_updated, failed
+
+
 async def open_active_thread(
     state: ONRState,
     msg: discord.Message,

@@ -310,3 +310,17 @@ def test_edit_caption_modal_defers_before_message_edit_and_releases_lock_on_time
 
     asyncio.run(_run())
     assert social_editions_store.get("2026-12-15").platforms["youtube"].caption_text == "Title: Updated Short #Shorts\n\nNew desc"
+
+
+def test_youtube_http_client_disables_308_redirects_for_resumable_uploads():
+    captured_http = []
+
+    def fake_build(name, version, http=None, cache_discovery=False):
+        captured_http.append(http)
+        return MagicMock()
+
+    with patch("services.youtube.build", side_effect=fake_build):
+        youtube._build_youtube_client(MagicMock(valid=True))
+
+    assert len(captured_http) == 1
+    assert 308 not in captured_http[0].http.redirect_codes

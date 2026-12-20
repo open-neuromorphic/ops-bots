@@ -68,9 +68,10 @@ def parse_youtube_caption(caption_text: str, fallback_title: str) -> tuple[str, 
 
 
 def _build_youtube_client(creds):
-    authed_http = google_auth_httplib2.AuthorizedHttp(
-        creds, http=httplib2.Http(timeout=DEFAULT_HTTP_TIMEOUT_SECONDS)
-    )
+    http = httplib2.Http(timeout=DEFAULT_HTTP_TIMEOUT_SECONDS)
+    # Google resumable uploads use HTTP 308 ("Resume Incomplete") without a Location header.
+    http.redirect_codes = set(http.redirect_codes) - {308}
+    authed_http = google_auth_httplib2.AuthorizedHttp(creds, http=http)
     return build("youtube", "v3", http=authed_http, cache_discovery=False)
 
 
