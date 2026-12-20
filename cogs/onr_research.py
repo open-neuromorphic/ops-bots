@@ -30,6 +30,7 @@ from pipeline.onr.weekly_digest import (
     get_tuesday_cohort_bounds,
     social_editions_store,
 )
+from services.arxiv import clean_latex
 from services.cache import get as cache_get, put as cache_put
 from utils.checks import _has_permission, has_any_clearance, require_clearance, resolve_member
 from utils.discord_utils import channel_matches, report_error, resolve_text_channel, send_report, text_to_file
@@ -48,6 +49,176 @@ def _get_poll_time() -> dt_time:
         minute=int(minute_str),
         tzinfo=ZoneInfo(config.ONR_POLL_TIMEZONE),
     )
+
+
+class ConfirmDiscussionView(discord.ui.View):
+    """Ephemeral confirmation dialog before opening an ONR discussion thread and pinging channels."""
+
+    def __init__(self, arxiv_id: str, owner_id: int, feed_message: discord.Message | None = None):
+        super().__init__(timeout=120)
+        self.arxiv_id = arxiv_id
+        self.owner_id = owner_id
+        self.feed_message = feed_message
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message(
+                "❌ This confirmation prompt belongs to another user.", ephemeral=True
+            )
+            return False
+        return True
+
+    @discord.ui.button(label="✅ Yes, Start Discussion", style=discord.ButtonStyle.success)
+    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
+        try:
+            await interaction.response.defer(ephemeral=True)
+            state = await onr_stats_store.get_async(self.arxiv_id)
+            paper = await onr_papers_store.get_async(self.arxiv_id)
+            if not state or not paper:
+                return await interaction.edit_original_response(
+                    content="❌ Could not find this paper in the ONR tracker.", view=None
+                )
+
+            guild_id = interaction.guild.id if interaction.guild else config.DISCORD_GUILD_ID
+            if state.status == "active" and state.thread_id:
+                thread_url = f"https://discord.com/channels/{guild_id}/{state.thread_id}"
+                return await interaction.edit_original_response(
+                    content=f"💬 Someone already opened this discussion! Join here:\n{thread_url}",
+                    view=None,
+                )
+            if state.status != "proposed":
+                return await interaction.edit_original_response(
+                    content=f"⌛ This paper is no longer open for a new discussion (status: `{state.status}`).",
+                    view=None,
+                )
+
+            feed_msg = self.feed_message
+            feed_chan = resolve_text_channel(interaction.guild, config.ONR_RESEARCH_CHANNEL)
+            if feed_chan:
+                try:
+                    feed_msg = await feed_chan.fetch_message(state.message_id)
+                except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                    pass
+
+            if not feed_msg:
+                return await interaction.edit_original_response(
+                    content="❌ Could not locate the original feed post to start the discussion.",
+                    view=None,
+                )
+
+            fires = max(
+                0,
+                next((r.count - (1 if r.me else 0) for r in getattr(feed_msg, "reactions", []) if str(r.emoji) == "🔥"), state.thumbs_up),
+            )
+            thread = await open_active_thread(
+                state, feed_msg, paper, fires=fires, opener=interaction.user, send_opener_dm=False
+            )
+            if thread is None:
+                refreshed = await onr_stats_store.get_async(self.arxiv_id)
+                if refreshed and refreshed.thread_id:
+                    thread_url = f"https://discord.com/channels/{guild_id}/{refreshed.thread_id}"
+                    return await interaction.edit_original_response(
+                        content=f"💬 Discussion is already open! Join here:\n{thread_url}",
+                        view=None,
+                    )
+                return await interaction.edit_original_response(
+                    content="⏳ Another user is already opening this discussion. Please check the feed post.",
+                    view=None,
+                )
+
+            await interaction.edit_original_response(
+                content=f"✅ **Discussion thread opened!** Head in to kick off the conversation:\n{thread.jump_url}",
+                view=None,
+            )
+        except Exception as e:
+            await report_error(interaction, e, f"Failed to start discussion for `{self.arxiv_id}`")
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.edit_message(
+            content="Cancelled — no discussion thread was started and no notifications were sent.",
+            view=None,
+        )
+
+
+class ONRDiscussButton(
+    discord.ui.DynamicItem[discord.ui.Button],
+    template=r"onr:discuss:(?P<aid>.+)",
+):
+    """Persistent feed button that opens an ephemeral confirmation before starting an ONR thread."""
+
+    def __init__(self, arxiv_id: str, label: str = "💬 Start Discussion", disabled: bool = False):
+        self.arxiv_id = arxiv_id
+        super().__init__(
+            discord.ui.Button(
+                label=label,
+                style=discord.ButtonStyle.secondary,
+                custom_id=f"onr:discuss:{arxiv_id}"[:100],
+                disabled=disabled,
+            )
+        )
+
+    @classmethod
+    async def from_custom_id(cls, interaction: discord.Interaction, item: discord.ui.Item, match: re.Match[str]):
+        return cls(
+            arxiv_id=match.group("aid"),
+            label=item.label or "💬 Start Discussion",
+            disabled=item.disabled,
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        try:
+            state = await onr_stats_store.get_async(self.arxiv_id)
+            paper = await onr_papers_store.get_async(self.arxiv_id)
+            if not state or not paper:
+                return await interaction.response.send_message(
+                    "❌ Could not find this paper in the ONR tracker.", ephemeral=True
+                )
+
+            guild_id = interaction.guild.id if interaction.guild else config.DISCORD_GUILD_ID
+            if state.status == "active" and state.thread_id:
+                thread_url = f"https://discord.com/channels/{guild_id}/{state.thread_id}"
+                return await interaction.response.send_message(
+                    f"💬 A discussion thread is already open for this paper:\n{thread_url}", ephemeral=True
+                )
+            if state.status == "completed" and state.thread_id:
+                thread_url = f"https://discord.com/channels/{guild_id}/{state.thread_id}"
+                return await interaction.response.send_message(
+                    f"✅ This paper's discussion has already concluded. Read the archive here:\n{thread_url}",
+                    ephemeral=True,
+                )
+            if state.status != "proposed":
+                return await interaction.response.send_message(
+                    f"⌛ The discussion window for this paper is closed (status: `{state.status}`).",
+                    ephemeral=True,
+                )
+
+            disc_chan = resolve_discussion_channel(interaction.guild)
+            general_chan = resolve_text_channel(interaction.guild, config.ONR_GENERAL_CHANNEL)
+            target_label = disc_chan.mention if disc_chan else "this channel"
+            notify_targets = []
+            if general_chan:
+                notify_targets.append(general_chan.mention)
+            notify_targets.append("the research reviewers channel")
+            notify_str = " and ".join(notify_targets)
+
+            prompt = (
+                f"💬 **Start a {config.ONR_DISCUSSION_HOURS}-hour discussion thread?**\n\n"
+                f"**Paper:** *{clean_latex(paper.title)}*\n\n"
+                f"Confirming will:\n"
+                f"• Open a public discussion thread in {target_label}\n"
+                f"• Send an announcement to {notify_str}\n"
+                f"• Log discussion comments for ONM *(comments may be featured online to promote ONM & the research)*\n\n"
+                f"Are you prepared to kick off the discussion?"
+            )
+            view = ConfirmDiscussionView(
+                arxiv_id=self.arxiv_id,
+                owner_id=interaction.user.id,
+                feed_message=interaction.message,
+            )
+            await interaction.response.send_message(content=prompt, view=view, ephemeral=True)
+        except Exception as e:
+            await report_error(interaction, e, f"Failed to open discussion confirmation for `{self.arxiv_id}`")
 
 
 class ManualSubmissionView(discord.ui.View):
@@ -251,6 +422,7 @@ async def submit_arxiv_for_qa(
 class ONRResearchCog(commands.GroupCog, group_name="onr", group_description="ONR Community Paper Listener"):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
+        self.bot.add_dynamic_items(ONRDiscussButton)
         logger.info("ONRResearchCog loaded.")
         self.poll_arxiv_task.start()
 
@@ -298,8 +470,7 @@ class ONRResearchCog(commands.GroupCog, group_name="onr", group_description="ONR
 
     @commands.Cog.listener()
     async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent):
-        emoji_str = str(payload.emoji)
-        if emoji_str not in ("🔥", "💬"):
+        if str(payload.emoji) != "🔥":
             return
         if payload.user_id == self.bot.user.id:
             return
@@ -318,22 +489,9 @@ class ONRResearchCog(commands.GroupCog, group_name="onr", group_description="ONR
         try:
             msg = await channel.fetch_message(payload.message_id)
             fires = max(0, next((r.count - (1 if r.me else 0) for r in msg.reactions if str(r.emoji) == "🔥"), 0))
-            if emoji_str == "🔥":
-                if state.status in ("proposed", "active") and fires != state.thumbs_up:
-                    state.thumbs_up = fires
-                    await onr_stats_store.put_async(state.arxiv_id, state)
-            elif emoji_str == "💬" and state.status == "proposed":
-                opener = payload.member or guild.get_member(payload.user_id) or self.bot.get_user(payload.user_id)
-                if opener is None:
-                    try:
-                        opener = await guild.fetch_member(payload.user_id)
-                    except (discord.NotFound, discord.HTTPException):
-                        opener = None
-                if opener and opener.bot:
-                    return
-                paper = await onr_papers_store.get_async(state.arxiv_id)
-                if paper:
-                    await open_active_thread(state, msg, paper, fires, opener=opener)
+            if state.status in ("proposed", "active") and fires != state.thumbs_up:
+                state.thumbs_up = fires
+                await onr_stats_store.put_async(state.arxiv_id, state)
         except Exception as e:
             logger.debug(f"Error checking reaction against state {state.arxiv_id}: {e}")
 

@@ -66,6 +66,23 @@ def get_license_display(license_uri: str, is_open: bool) -> str:
     return f"❌ Closed (**{formatted}**)"
 
 
+def build_paper_view(arxiv_id: str, thread_url: str | None = None) -> discord.ui.View:
+    """Builds the feed post button view: Start Discussion (persistent DynamicItem) or Join Discussion link."""
+    view = discord.ui.View(timeout=None)
+    if thread_url:
+        view.add_item(discord.ui.Button(label="💬 Join Discussion", style=discord.ButtonStyle.link, url=thread_url))
+    else:
+        custom_id = f"onr:discuss:{arxiv_id}"[:100]
+        view.add_item(
+            discord.ui.Button(
+                label="💬 Start Discussion",
+                style=discord.ButtonStyle.secondary,
+                custom_id=custom_id,
+            )
+        )
+    return view
+
+
 def build_paper_embed(
     paper: ArxivPaper,
     discussion_channel: discord.abc.GuildChannel | None = None,
@@ -76,8 +93,8 @@ def build_paper_embed(
     if include_instructions:
         target_hint = f" in {discussion_channel.mention}" if discussion_channel else ""
         description += (
-            f"\n\n*React with 🔥 if you like this paper, or 💬 to open a "
-            f"{config.ONR_DISCUSSION_HOURS}-hour discussion thread{target_hint} to create comments!*"
+            f"\n\n*React with 🔥 if you like this paper, or click **💬 Start Discussion** below "
+            f"to open a {config.ONR_DISCUSSION_HOURS}-hour discussion thread{target_hint}!*"
         )
 
     embed = discord.Embed(
@@ -132,10 +149,10 @@ async def run_sync_pipeline(bot: discord.Client) -> tuple[int, int]:
 async def post_paper_to_channel(channel: discord.TextChannel, paper: ArxivPaper) -> discord.Message:
     discussion_chan = resolve_discussion_channel(channel.guild)
     embed = build_paper_embed(paper, discussion_channel=discussion_chan, include_instructions=True)
+    view = build_paper_view(paper.arxiv_id)
 
-    msg = await channel.send(embed=embed)
+    msg = await channel.send(embed=embed, view=view)
     await msg.add_reaction("🔥")
-    await msg.add_reaction("💬")
 
     state = ONRState(
         arxiv_id=paper.arxiv_id,
@@ -153,15 +170,16 @@ async def open_active_thread(
     paper: ArxivPaper,
     fires: int = 0,
     opener: discord.abc.User | None = None,
-):
+    send_opener_dm: bool = True,
+) -> discord.Thread | None:
     if state.arxiv_id in _opening_papers or state.status != "proposed":
-        return
+        return None
     _opening_papers.add(state.arxiv_id)
 
     try:
         persisted = await onr_stats_store.get_async(state.arxiv_id)
         if persisted is not None and persisted.status != "proposed":
-            return
+            return None
 
         clean_title_str = clean_latex(paper.title)
         thread_name = f"Discussion: {clean_title_str[:50]}"
@@ -206,8 +224,9 @@ async def open_active_thread(
         state.thumbs_up = max(0, fires)
         await onr_stats_store.put_async(state.arxiv_id, state)
 
-        if discussion_chan and discussion_chan.id != msg.channel.id and msg.embeds:
-            try:
+        try:
+            edit_kwargs: dict = {"view": build_paper_view(paper.arxiv_id, thread_url=thread.jump_url)}
+            if discussion_chan and discussion_chan.id != msg.channel.id and msg.embeds:
                 feed_embed = msg.embeds[0].copy() if hasattr(msg.embeds[0], "copy") else msg.embeds[0]
                 if len(getattr(feed_embed, "fields", [])) < 25:
                     feed_embed.add_field(
@@ -215,9 +234,10 @@ async def open_active_thread(
                         value=f"[Join discussion in #{discussion_chan.name}]({thread.jump_url})",
                         inline=False,
                     )
-                    await msg.edit(embed=feed_embed)
-            except Exception as e:
-                logger.debug(f"Could not update feed post with thread link for {paper.arxiv_id}: {e}")
+                    edit_kwargs["embed"] = feed_embed
+            await msg.edit(**edit_kwargs)
+        except Exception as e:
+            logger.debug(f"Could not update feed post with thread link for {paper.arxiv_id}: {e}")
 
         announce_embed = discord.Embed(
             title="📡 New Research Discussion Opened!",
@@ -253,34 +273,17 @@ async def open_active_thread(
         elif not general_chan:
             logger.warning(f"General announcement channel '{config.ONR_GENERAL_CHANNEL}' not found.")
 
-        notified_ids = set()
-        if opener and not opener.bot:
+        if send_opener_dm and opener and not opener.bot:
             try:
                 await opener.send(
                     f"💬 **Discussion Opened!**\n"
                     f"Your discussion thread for **{clean_title_str}** is now open for the next {config.ONR_DISCUSSION_HOURS} hours.\n\n"
                     f"Join and post your comments here: {thread.jump_url}"
                 )
-                notified_ids.add(opener.id)
             except discord.Forbidden:
                 logger.debug(f"Could not DM {opener.name}, DMs disabled.")
 
-        try:
-            for reaction in msg.reactions:
-                if str(reaction.emoji) == "💬":
-                    async for user in reaction.users():
-                        if not user.bot and user.id not in notified_ids:
-                            try:
-                                await user.send(
-                                    f"💬 **Discussion Opened!**\n"
-                                    f"A discussion thread for **{clean_title_str}** is now open for the next {config.ONR_DISCUSSION_HOURS} hours.\n\n"
-                                    f"Join and post your comments here: {thread.jump_url}"
-                                )
-                                notified_ids.add(user.id)
-                            except discord.Forbidden:
-                                logger.debug(f"Could not DM {user.name}, DMs disabled.")
-        except Exception as e:
-            logger.error(f"Error sending DMs to discussion starters for {paper.arxiv_id}: {e}")
+        return thread
     finally:
         _opening_papers.discard(state.arxiv_id)
 
@@ -301,7 +304,6 @@ async def process_state_machine(channel: discord.TextChannel) -> int:
             continue
 
         fires = max(0, next((r.count - (1 if r.me else 0) for r in msg.reactions if str(r.emoji) == "🔥"), 0))
-        comments_react = max(0, next((r.count - (1 if r.me else 0) for r in msg.reactions if str(r.emoji) == "💬"), 0))
         thumbs_changed = fires != state.thumbs_up
         state.thumbs_up = fires
 
@@ -311,14 +313,13 @@ async def process_state_machine(channel: discord.TextChannel) -> int:
 
         if state.status == "proposed":
             proposed_dt = datetime.fromisoformat(state.proposed_at.replace('Z', '+00:00'))
-            if comments_react >= 1:
-                await open_active_thread(state, msg, paper, fires)
-            elif now > proposed_dt + timedelta(days=config.ONR_PROPOSAL_DAYS):
+            if now > proposed_dt + timedelta(days=config.ONR_PROPOSAL_DAYS):
                 state.status = "expired"
                 await onr_stats_store.put_async(state.arxiv_id, state)
                 try:
                     kwargs = {
-                        "content": "⌛ **Discussion window closed.** No discussion thread was opened for this paper within the proposal window."
+                        "content": "⌛ **Discussion window closed.** No discussion thread was opened for this paper within the proposal window.",
+                        "view": None,
                     }
                     if msg.embeds:
                         embed = msg.embeds[0]
@@ -328,8 +329,8 @@ async def process_state_machine(channel: discord.TextChannel) -> int:
                     await msg.edit(**kwargs)
                     try:
                         await msg.clear_reaction("💬")
-                    except discord.Forbidden:
-                        await msg.remove_reaction("💬", channel.guild.me)
+                    except (discord.Forbidden, discord.NotFound, discord.HTTPException):
+                        pass
                 except Exception as e:
                     logger.warning(f"Could not update expired message UI for {state.arxiv_id}: {e}")
             elif thumbs_changed:
