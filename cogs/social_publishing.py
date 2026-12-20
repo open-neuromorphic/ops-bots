@@ -21,7 +21,12 @@ from pipeline.video.renderer import render_video_edition_async
 from pipeline.video.slides_common import fmt_window
 from services.linkedin import is_linkedin_configured, publish_linkedin_video
 from services.state_store import TypedStateStore
-from services.youtube import is_youtube_configured, parse_youtube_caption, publish_youtube_short
+from services.youtube import (
+    apply_youtube_short_thumbnail,
+    is_youtube_configured,
+    parse_youtube_caption,
+    publish_youtube_short,
+)
 from utils.checks import has_any_clearance, require_any_clearance, resolve_member
 from utils.discord_utils import report_error, resolve_text_channel
 
@@ -31,6 +36,7 @@ SOCIAL_ALLOWED_ROLES = ("ec_admin", "volunteer_content", "volunteer_technical")
 MAX_DISCORD_VIDEO_BYTES = 19 * 1024 * 1024
 MESSAGE_EDIT_TIMEOUT_SECONDS = 15.0
 API_PUBLISH_TIMEOUT_SECONDS = 300.0
+THUMBNAIL_APPLY_TIMEOUT_SECONDS = 150.0
 social_editions_store = TypedStateStore(WeeklyVideoEdition, "social_editions")
 
 _edition_locks: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Lock]] = WeakKeyDictionary()
@@ -60,6 +66,25 @@ def _publishing_mode_label(platform: str) -> str:
     if platform == "youtube" and is_youtube_configured():
         return f"YouTube API ({config.YOUTUBE_PRIVACY_STATUS})"
     return "Manual Posting"
+
+
+def _resolve_slide1_thumbnail(pstate: PlatformPublishState, platform: str) -> Path | None:
+    """Locates slide 1 (00_intro.png) for a rendered platform edition."""
+    candidates: list[Path] = []
+    if pstate.stills_dir:
+        candidates.append(Path(pstate.stills_dir))
+    if pstate.rendered_mp4_path:
+        candidates.append(Path(pstate.rendered_mp4_path).parent / f"stills_{platform}")
+
+    for stills_dir in candidates:
+        intro = stills_dir / "00_intro.png"
+        if intro.is_file():
+            return intro
+        if stills_dir.is_dir():
+            pngs = sorted(stills_dir.glob("*.png"))
+            if pngs:
+                return pngs[0]
+    return None
 
 
 def _get_edition_lock(edition_id: str, platform: str) -> asyncio.Lock:
@@ -564,6 +589,7 @@ async def _handle_approve(interaction: discord.Interaction, edition: WeeklyVideo
         else:
             raise ValueError(f"Automated API publishing is not implemented for `{platform}`.")
 
+        # Persist published state immediately before optional thumbnail step so retries never double-upload.
         pstate.status = "published"
         pstate.external_asset_urn = asset_id
         pstate.external_post_url = post_url
@@ -572,12 +598,28 @@ async def _handle_approve(interaction: discord.Interaction, edition: WeeklyVideo
         edition.overall_status = compute_overall_status(edition.platforms)
         await social_editions_store.put_async(edition.edition_id, edition)
 
+        thumb_note = ""
+        if platform == "youtube":
+            thumb_path = await asyncio.to_thread(_resolve_slide1_thumbnail, pstate, platform)
+            if thumb_path:
+                try:
+                    ok, thumb_msg = await asyncio.wait_for(
+                        apply_youtube_short_thumbnail(asset_id, thumb_path),
+                        timeout=THUMBNAIL_APPLY_TIMEOUT_SECONDS,
+                    )
+                    thumb_note = f"🖼️ {thumb_msg}" if ok else f"⚠️ {thumb_msg}"
+                except Exception as thumb_err:
+                    logger.warning(f"Thumbnail application failed for YouTube Short {asset_id}: {thumb_err}")
+                    thumb_note = f"⚠️ Video published, but custom thumbnail failed: `{thumb_err}`"
+
+        status_note = f"✅ Approved & published by {interaction.user.mention}."
+        if thumb_note:
+            status_note = f"{status_note}\n{thumb_note}"
+
         export = await _load_export_optional(edition)
         if interaction.message:
             try:
-                embed = build_review_embed(
-                    edition, platform, export=export, status_note=f"✅ Approved & published by {interaction.user.mention}."
-                )
+                embed = build_review_embed(edition, platform, export=export, status_note=status_note)
                 await asyncio.wait_for(
                     interaction.message.edit(embed=embed, view=build_review_view(edition.edition_id, platform, disabled=True)),
                     timeout=MESSAGE_EDIT_TIMEOUT_SECONDS,
@@ -588,10 +630,10 @@ async def _handle_approve(interaction: discord.Interaction, edition: WeeklyVideo
         await _update_starter_message(
             interaction.guild, edition, platform, export=export, actor_mention=interaction.user.mention
         )
-        await interaction.followup.send(
-            f"🎉 Published edition `{edition.edition_id}` to {_platform_display(platform)}!\n{post_url}",
-            ephemeral=True,
-        )
+        followup_msg = f"🎉 Published edition `{edition.edition_id}` to {_platform_display(platform)}!\n{post_url}"
+        if thumb_note:
+            followup_msg += f"\n{thumb_note}"
+        await interaction.followup.send(followup_msg, ephemeral=True)
     except Exception as e:
         logger.exception(f"Failed publishing {edition.edition_id} ({platform}): {e}")
         pstate.error_message = str(e)

@@ -77,12 +77,60 @@ def test_is_youtube_configured_and_publish_resumable_upload_with_retry(tmp_path,
         asyncio.run(youtube.publish_youtube_short(mp4, title="T", description="D", privacy_status="friends"))
 
 
-def test_discord_hitl_youtube_approve_publishes_via_api_and_prevents_double_publish(tmp_path, monkeypatch):
+def test_apply_youtube_short_thumbnail_waits_for_processing_and_handles_http_error(tmp_path, monkeypatch):
+    tok_path = tmp_path / "token_youtube.json"
+    tok_path.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(config, "YOUTUBE_TOKEN_FILE", str(tok_path))
+
+    thumb = tmp_path / "00_intro.png"
+    thumb.write_bytes(b"\x89PNG\r\n\x1a\nFAKEPNG")
+
+    poll_req = MagicMock()
+    poll_req.execute.side_effect = [
+        {"items": [{"processingDetails": {"processingStatus": "processing"}, "status": {"uploadStatus": "uploaded"}}]},
+        {"items": [{"processingDetails": {"processingStatus": "succeeded"}, "status": {"uploadStatus": "processed"}}]},
+    ]
+    mock_videos = MagicMock()
+    mock_videos.list.return_value = poll_req
+    mock_thumbs = MagicMock()
+    mock_thumbs.set.return_value = MagicMock(execute=MagicMock(return_value={"items": [{}]}))
+
+    mock_service = MagicMock()
+    mock_service.videos.return_value = mock_videos
+    mock_service.thumbnails.return_value = mock_thumbs
+
+    with patch("services.youtube._load_youtube_service", return_value=mock_service), \
+         patch("services.youtube.time.sleep"):
+        ok, msg = asyncio.run(youtube.apply_youtube_short_thumbnail("yt123", thumb, wait_timeout_seconds=30, poll_interval_seconds=0.1))
+
+    assert ok is True
+    assert "00_intro.png" in msg
+    assert poll_req.execute.call_count == 2
+    assert mock_thumbs.set.call_args.kwargs["videoId"] == "yt123"
+
+    # Graceful non-fatal failure when YouTube returns 403 (e.g. unverified channel)
+    poll_req_ok = MagicMock(execute=MagicMock(return_value={"items": [{"processingDetails": {"processingStatus": "succeeded"}}]}))
+    mock_videos.list.return_value = poll_req_ok
+    mock_thumbs.set.return_value = MagicMock(
+        execute=MagicMock(side_effect=HttpError(MagicMock(status=403, reason="Forbidden"), b"forbidden"))
+    )
+    with patch("services.youtube._load_youtube_service", return_value=mock_service):
+        ok_err, msg_err = asyncio.run(youtube.apply_youtube_short_thumbnail("yt123", thumb))
+    assert ok_err is False
+    assert "403" in msg_err
+
+
+def test_discord_hitl_youtube_approve_publishes_applies_slide1_thumbnail_and_blocks_double_publish(tmp_path, monkeypatch):
     tok_path = tmp_path / "token_youtube.json"
     tok_path.write_text("{}", encoding="utf-8")
     monkeypatch.setattr(config, "STATE_DIR", str(tmp_path / "state"))
     monkeypatch.setattr(config, "YOUTUBE_TOKEN_FILE", str(tok_path))
     monkeypatch.setattr(config, "YOUTUBE_PRIVACY_STATUS", "unlisted")
+
+    stills_dir = tmp_path / "stills_youtube"
+    stills_dir.mkdir()
+    intro_png = stills_dir / "00_intro.png"
+    intro_png.write_bytes(b"PNGDATA")
 
     mp4 = tmp_path / "2026-12-15_youtube.mp4"
     mp4.write_bytes(b"MP4")
@@ -96,6 +144,7 @@ def test_discord_hitl_youtube_approve_publishes_via_api_and_prevents_double_publ
             "youtube": PlatformPublishState(
                 status="pending_approval",
                 rendered_mp4_path=str(mp4),
+                stills_dir=str(stills_dir),
                 caption_text="Title: Top 5 Neuromorphic Papers #Shorts\n\nBody copy",
                 review_starter_message_id=501,
             )
@@ -134,11 +183,17 @@ def test_discord_hitl_youtube_approve_publishes_via_api_and_prevents_double_publ
             "cogs.social_publishing.publish_youtube_short",
             AsyncMock(return_value=("yt999", "https://youtube.com/shorts/yt999")),
         ) as mock_pub, \
+             patch(
+                 "cogs.social_publishing.apply_youtube_short_thumbnail",
+                 AsyncMock(return_value=(True, "Custom thumbnail set (`00_intro.png`).")),
+             ) as mock_thumb, \
              patch("cogs.social_publishing.resolve_text_channel", return_value=parent_chan):
             await btn.callback(i1)
             assert mock_pub.await_count == 1
             assert mock_pub.await_args.kwargs["title"] == "Top 5 Neuromorphic Papers #Shorts"
             assert mock_pub.await_args.kwargs["description"] == "Body copy"
+            mock_thumb.assert_awaited_once_with("yt999", intro_png)
+            assert "00_intro.png" in i1.followup.send.await_args.args[0]
 
             i2 = _make_inter()
             await btn.callback(i2)

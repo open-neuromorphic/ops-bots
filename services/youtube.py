@@ -72,12 +72,20 @@ def _build_youtube_client(creds):
     return build("youtube", "v3", http=authed_http, cache_discovery=False)
 
 
-def get_authenticated_channel_info() -> dict[str, str]:
-    """Fetches the authenticated YouTube channel's title, customUrl, and ID."""
+def _load_youtube_service():
     creds = google_api_utils.get_credentials(
         config.YOUTUBE_TOKEN_FILE, config.YOUTUBE_SCOPES, allow_interactive=False
     )
-    service = _build_youtube_client(creds)
+    if not creds or not creds.valid:
+        raise YouTubeAPIError(
+            "YouTube OAuth credentials missing or invalid. Run 'python ops/auth_youtube.py' to re-authenticate."
+        )
+    return _build_youtube_client(creds)
+
+
+def get_authenticated_channel_info() -> dict[str, str]:
+    """Fetches the authenticated YouTube channel's title, customUrl, and ID."""
+    service = _load_youtube_service()
     resp = service.channels().list(part="snippet", mine=True).execute()
     items = resp.get("items") or []
     if not items:
@@ -91,6 +99,76 @@ def get_authenticated_channel_info() -> dict[str, str]:
     }
 
 
+def _wait_for_video_processed_sync(
+    service,
+    video_id: str,
+    timeout_seconds: float = 120.0,
+    poll_interval: float = 5.0,
+) -> tuple[bool, str]:
+    """Polls YouTube until processingDetails.processingStatus == 'succeeded' (required for Shorts thumbnails)."""
+    deadline = time.monotonic() + max(0.0, timeout_seconds)
+    last_state = "unknown"
+
+    while True:
+        try:
+            resp = service.videos().list(part="processingDetails,status", id=video_id).execute()
+            items = resp.get("items") or []
+            if items:
+                item = items[0]
+                proc_status = str((item.get("processingDetails") or {}).get("processingStatus") or "").lower()
+                upload_status = str((item.get("status") or {}).get("uploadStatus") or "").lower()
+                last_state = proc_status or upload_status or "unknown"
+                if proc_status == "succeeded" or upload_status == "processed":
+                    return True, last_state
+                if proc_status in ("failed", "terminated") or upload_status in ("failed", "rejected", "deleted"):
+                    return False, last_state
+        except HttpError as err:
+            status_code = getattr(err.resp, "status", None)
+            logger.debug(f"Transient error polling processing status for {video_id} (HTTP {status_code}): {err}")
+            last_state = f"http_{status_code}"
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False, f"timeout ({last_state})"
+        time.sleep(min(poll_interval, remaining))
+
+
+def _apply_thumbnail_after_processing_sync(
+    video_id: str,
+    thumbnail_path: Path,
+    wait_timeout_seconds: float = 120.0,
+    poll_interval_seconds: float = 5.0,
+    service=None,
+) -> tuple[bool, str]:
+    if not thumbnail_path.is_file():
+        return False, f"Thumbnail file not found: `{thumbnail_path.name}`."
+
+    yt = service or _load_youtube_service()
+    processed, proc_state = _wait_for_video_processed_sync(
+        yt,
+        video_id,
+        timeout_seconds=wait_timeout_seconds,
+        poll_interval=poll_interval_seconds,
+    )
+    if not processed:
+        logger.warning(f"YouTube Short {video_id} did not finish processing in time ({proc_state}); attempting thumbnail anyway.")
+
+    suffix = thumbnail_path.suffix.lower()
+    mime = "image/jpeg" if suffix in (".jpg", ".jpeg") else "image/png"
+    media = MediaFileUpload(str(thumbnail_path), mimetype=mime, resumable=False)
+
+    try:
+        yt.thumbnails().set(videoId=video_id, media_body=media).execute()
+    except HttpError as err:
+        status_code = getattr(err.resp, "status", None)
+        logger.warning(f"Failed to set YouTube thumbnail for {video_id} (HTTP {status_code}): {err}")
+        return False, f"Thumbnail upload failed (HTTP {status_code})."
+
+    if processed:
+        return True, f"Custom thumbnail set (`{thumbnail_path.name}`)."
+    return True, f"Custom thumbnail uploaded (`{thumbnail_path.name}`), though video processing was still `{proc_state}`."
+
+
 def _upload_youtube_short_sync(
     mp4_path: Path,
     title: str,
@@ -98,6 +176,7 @@ def _upload_youtube_short_sync(
     privacy_status: str,
     category_id: str,
     tags: Sequence[str],
+    thumbnail_path: Path | None = None,
     max_retries: int = 3,
 ) -> tuple[str, str]:
     if privacy_status not in VALID_PRIVACY_STATUSES:
@@ -105,15 +184,7 @@ def _upload_youtube_short_sync(
     if not mp4_path.is_file():
         raise FileNotFoundError(f"Video file not found: {mp4_path}")
 
-    creds = google_api_utils.get_credentials(
-        config.YOUTUBE_TOKEN_FILE, config.YOUTUBE_SCOPES, allow_interactive=False
-    )
-    if not creds or not creds.valid:
-        raise YouTubeAPIError(
-            "YouTube OAuth credentials missing or invalid. Run 'python ops/auth_youtube.py' to re-authenticate."
-        )
-
-    service = _build_youtube_client(creds)
+    service = _load_youtube_service()
     body = {
         "snippet": {
             "title": title[:YOUTUBE_TITLE_LIMIT],
@@ -154,6 +225,11 @@ def _upload_youtube_short_sync(
 
     shorts_url = f"https://youtube.com/shorts/{video_id}"
     logger.info(f"Uploaded YouTube Short {video_id} ({privacy_status}): {shorts_url}")
+
+    if thumbnail_path is not None:
+        ok, thumb_msg = _apply_thumbnail_after_processing_sync(video_id, thumbnail_path, service=service)
+        logger.info(f"YouTube thumbnail result for {video_id} (ok={ok}): {thumb_msg}")
+
     return video_id, shorts_url
 
 
@@ -164,6 +240,7 @@ async def publish_youtube_short(
     privacy_status: str | None = None,
     category_id: str | None = None,
     tags: Sequence[str] = DEFAULT_SHORTS_TAGS,
+    thumbnail_path: Path | None = None,
 ) -> tuple[str, str]:
     """Uploads an MP4 Short via YouTube Data API v3 off the event loop. Returns (video_id, shorts_url)."""
     resolved_privacy = (privacy_status or config.YOUTUBE_PRIVACY_STATUS or "public").strip().lower()
@@ -176,4 +253,21 @@ async def publish_youtube_short(
         resolved_privacy,
         resolved_category,
         tags,
+        Path(thumbnail_path) if thumbnail_path else None,
+    )
+
+
+async def apply_youtube_short_thumbnail(
+    video_id: str,
+    thumbnail_path: Path,
+    wait_timeout_seconds: float = 120.0,
+    poll_interval_seconds: float = 5.0,
+) -> tuple[bool, str]:
+    """Waits for YouTube Short processing to complete and sets the custom thumbnail off the event loop."""
+    return await asyncio.to_thread(
+        _apply_thumbnail_after_processing_sync,
+        video_id,
+        Path(thumbnail_path),
+        wait_timeout_seconds,
+        poll_interval_seconds,
     )
