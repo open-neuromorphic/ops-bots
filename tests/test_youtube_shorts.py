@@ -1,9 +1,22 @@
 import asyncio
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
+from zoneinfo import ZoneInfo
+import discord
 import pytest
 
+import config
+from cogs.social_publishing import (
+    EditCaptionModal,
+    MarkPostedModal,
+    SocialPublishingCog,
+    SocialReviewButton,
+    social_editions_store,
+)
 from models.onr import WeeklyTopPaperItem, WeeklyTopPapersExport, WeeklyWindow
+from models.social import PlatformPublishState, VideoRenderResult, compute_overall_status
+from pipeline.onr.weekly_digest import ensure_tuesday_video_edition
 from pipeline.video import renderer
 from pipeline.video.caption import (
     YOUTUBE_MAX_CHARS,
@@ -73,6 +86,23 @@ def _sample_export(items: list[WeeklyTopPaperItem] | None = None) -> WeeklyTopPa
         limit=5,
         items=items,
     )
+
+
+def _make_admin_interaction() -> MagicMock:
+    inter = MagicMock()
+    member = MagicMock(spec=discord.Member)
+    member.guild_permissions.administrator = True
+    member.roles = []
+    member.mention = "<@1>"
+    inter.user = member
+    inter.guild = MagicMock(spec=discord.Guild)
+    inter.message = MagicMock()
+    inter.message.edit = AsyncMock()
+    inter.response.defer = AsyncMock()
+    inter.response.send_message = AsyncMock()
+    inter.response.send_modal = AsyncMock()
+    inter.followup.send = AsyncMock()
+    return inter
 
 
 def test_youtube_format_dimensions_safe_zones_and_slides():
@@ -195,3 +225,99 @@ def test_render_slides_async_uses_youtube_9x16_viewport(tmp_path):
     assert seen_viewports == [{"width": 1080, "height": 1920}]
     assert [p.name for p, _ in rendered] == ["00_intro.png", "01_paper.png", "02_paper.png", "99_cta.png"]
     assert [dur for _, dur in rendered] == [4.5, 5.8, 5.8, 4.5]
+
+
+def test_multiplatform_tuesday_queue_renders_separate_threads_and_tracks_partial_publish(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setattr(config, "SOCIAL_VIDEOS_DIR", str(tmp_path / "artifacts" / "social_videos"))
+    monkeypatch.setattr(config, "DISCORD_GUILD_ID", 999)
+    monkeypatch.setattr(config, "SOCIAL_VIDEO_PLATFORMS", ["linkedin", "youtube"])
+    monkeypatch.setattr(config, "LINKEDIN_ACCESS_TOKEN", None)
+
+    export = _sample_export()
+    mock_guild = MagicMock(spec=discord.Guild)
+    tue_pt = datetime(2026, 12, 15, 13, 5, tzinfo=ZoneInfo("America/Los_Angeles"))
+
+    with patch("pipeline.onr.weekly_digest.build_weekly_top_papers_export", AsyncMock(return_value=export)):
+        edition = asyncio.run(ensure_tuesday_video_edition(mock_guild, now=tue_pt))
+
+    assert edition is not None
+    assert set(edition.platforms.keys()) == {"linkedin", "youtube"}
+    assert edition.platforms["youtube"].status == "pending_render"
+
+    render_targets = []
+
+    async def fake_render(data, out_mp4, stills_dir=None, target="linkedin", **kw):
+        render_targets.append(target)
+        out_mp4.parent.mkdir(parents=True, exist_ok=True)
+        out_mp4.write_bytes(b"MP4DATA")
+        return VideoRenderResult(
+            out_mp4=out_mp4, stills_dir=stills_dir, duration_seconds=14.8,
+            slide_names=["00_intro.png", "01_paper.png", "99_cta.png"], file_size_bytes=7,
+        )
+
+    thread_ids = iter([77001, 77002])
+    starter_ids = iter([66001, 66002])
+    created_threads = {}
+
+    async def fake_chan_send(**kwargs):
+        sid = next(starter_ids)
+        tid = next(thread_ids)
+        th = MagicMock(id=tid)
+        th.send = AsyncMock(return_value=MagicMock(id=tid + 100, channel=th))
+        created_threads[tid] = th
+        st = MagicMock(id=sid)
+        st.create_thread = AsyncMock(return_value=th)
+        return st
+
+    review_chan = MagicMock(spec=discord.TextChannel, id=555)
+    review_chan.name = "social-media-coordination"
+    review_chan.guild = MagicMock(filesize_limit=20 * 1024 * 1024)
+    review_chan.send = AsyncMock(side_effect=fake_chan_send)
+
+    bot = MagicMock()
+    bot.get_guild.return_value = MagicMock(spec=discord.Guild)
+    cog = SocialPublishingCog(bot)
+
+    with patch("cogs.social_publishing.resolve_text_channel", return_value=review_chan), \
+         patch("cogs.social_publishing.render_video_edition_async", side_effect=fake_render):
+        processed = asyncio.run(cog.process_pending_editions())
+
+    assert processed == 2
+    assert render_targets == ["linkedin", "youtube"]
+    saved = social_editions_store.get("2026-12-15")
+    assert saved.overall_status == "pending_approval"
+    assert saved.platforms["youtube"].review_thread_id == 77002
+    assert "#Shorts" in (saved.platforms["youtube"].caption_text or "")
+    assert "Title: " in (saved.platforms["youtube"].caption_text or "")
+    assert "Title: " not in (saved.platforms["linkedin"].caption_text or "")
+
+    async def _check_modal_and_mark_posted():
+        yt_modal = EditCaptionModal("2026-12-15", "youtube", "Caption", MagicMock(edit=AsyncMock()))
+        assert yt_modal.caption_input.max_length == YOUTUBE_MAX_CHARS
+
+        yt_btn = SocialReviewButton("approve", "2026-12-15", "youtube", "✅ Mark Posted", discord.ButtonStyle.success)
+        inter_btn = _make_admin_interaction()
+        await yt_btn.callback(inter_btn)
+        assert isinstance(inter_btn.response.send_modal.await_args.args[0], MarkPostedModal)
+
+        modal = MarkPostedModal("2026-12-15", "youtube", inter_btn.message)
+        modal.post_url_input._value = "https://youtube.com/shorts/abc123"
+        with patch("cogs.social_publishing.resolve_text_channel", return_value=review_chan):
+            await modal.on_submit(_make_admin_interaction())
+
+    asyncio.run(_check_modal_and_mark_posted())
+
+    after_yt = social_editions_store.get("2026-12-15")
+    assert after_yt.platforms["youtube"].status == "published"
+    assert after_yt.platforms["youtube"].external_post_url == "https://youtube.com/shorts/abc123"
+    assert after_yt.overall_status == "pending_approval"
+
+    assert compute_overall_status({
+        "linkedin": PlatformPublishState(status="rejected"),
+        "youtube": PlatformPublishState(status="published"),
+    }) == "published"
+    assert compute_overall_status({
+        "linkedin": PlatformPublishState(status="published"),
+        "youtube": PlatformPublishState(status="published"),
+    }) == "published"

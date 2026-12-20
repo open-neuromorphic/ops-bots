@@ -284,13 +284,14 @@ async def ensure_tuesday_video_edition(
 
     featured_ids = [item.arxiv_id for item in export.items]
     if featured_ids:
+        target_platforms = list(dict.fromkeys(config.SOCIAL_VIDEO_PLATFORMS)) or ["linkedin"]
         edition = WeeklyVideoEdition(
             edition_id=edition_id,
             created_at=ref.isoformat(),
             overall_status="data_ready",
             top5_export_path=str(export_path),
             featured_arxiv_ids=featured_ids,
-            platforms={"linkedin": PlatformPublishState(status="pending_render")},
+            platforms={plat: PlatformPublishState(status="pending_render") for plat in target_platforms},
         )
     else:
         edition = WeeklyVideoEdition(

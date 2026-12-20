@@ -52,3 +52,25 @@ class VideoRenderResult(BaseModel):
     slide_names: List[str]
     file_size_bytes: int
     audio_track: Optional[str] = None
+
+
+def compute_overall_status(platforms: Dict[str, PlatformPublishState]) -> EditionStatus:
+    """Derives an edition's aggregate lifecycle status across all configured platforms."""
+    if not platforms:
+        return "skipped"
+    statuses = [p.status for p in platforms.values()]
+    if "pending_render" in statuses:
+        return "data_ready"
+    if all(s == "published" for s in statuses):
+        return "published"
+    if all(s == "rejected" for s in statuses):
+        return "skipped"
+    if "pending_approval" in statuses:
+        return "pending_approval"
+    if "rendered" in statuses:
+        return "rendered"
+    if "failed" in statuses:
+        return "failed"
+    if "published" in statuses:
+        return "published"
+    return "skipped"

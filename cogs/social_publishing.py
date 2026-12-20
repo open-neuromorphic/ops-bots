@@ -14,8 +14,9 @@ from discord.ext import commands, tasks
 
 import config
 from models.onr import WeeklyTopPapersExport
-from models.social import PlatformPublishState, VideoRenderResult, WeeklyVideoEdition
-from pipeline.video.caption import LINKEDIN_MAX_CHARS, build_linkedin_post
+from models.social import PlatformPublishState, VideoRenderResult, WeeklyVideoEdition, compute_overall_status
+from pipeline.video.caption import LINKEDIN_MAX_CHARS, YOUTUBE_MAX_CHARS, build_caption_for_platform
+from pipeline.video.formats import FORMATS
 from pipeline.video.renderer import render_video_edition_async
 from pipeline.video.slides_common import fmt_window
 from services.linkedin import is_linkedin_configured, publish_linkedin_video
@@ -30,6 +31,20 @@ MAX_DISCORD_VIDEO_BYTES = 19 * 1024 * 1024
 social_editions_store = TypedStateStore(WeeklyVideoEdition, "social_editions")
 
 _edition_locks: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Lock]] = WeakKeyDictionary()
+
+PLATFORM_CHOICES = [
+    app_commands.Choice(name="All Configured Platforms", value="all"),
+    app_commands.Choice(name="LinkedIn (4:5)", value="linkedin"),
+    app_commands.Choice(name="YouTube Shorts (9:16)", value="youtube"),
+]
+
+
+def _platform_display(platform: str) -> str:
+    return {"linkedin": "LinkedIn", "youtube": "YouTube Shorts"}.get(platform, platform.title())
+
+
+def _is_api_publish_ready(platform: str) -> bool:
+    return platform == "linkedin" and is_linkedin_configured()
 
 
 def _get_edition_lock(edition_id: str, platform: str) -> asyncio.Lock:
@@ -85,7 +100,7 @@ def _build_starter_content(
     win_str = fmt_window(export.model_dump()) if export else ""
     win_part = f" ({win_str})" if win_str else ""
     paper_count = len(edition.featured_arxiv_ids)
-    header = f"🎬 **Weekly ONR Video — `{edition.edition_id}`** ({platform.title()}{win_part})"
+    header = f"🎬 **Weekly ONR Video — `{edition.edition_id}`** ({_platform_display(platform)}{win_part})"
 
     if pstate.status == "published":
         who = f" by {actor_mention}" if actor_mention else ""
@@ -151,6 +166,8 @@ async def render_edition_platform(
     platform: str = "linkedin",
     keep_existing_caption: bool = False,
 ) -> tuple[WeeklyVideoEdition, VideoRenderResult, WeeklyTopPapersExport]:
+    if platform not in FORMATS:
+        raise ValueError(f"Unsupported video platform `{platform}`.")
     edition = await social_editions_store.get_async(edition_id)
     if not edition:
         raise ValueError(f"Edition `{edition_id}` not found in state store.")
@@ -175,7 +192,7 @@ async def render_edition_platform(
     if keep_existing_caption and prev and prev.caption_text:
         caption = prev.caption_text
     else:
-        caption = build_linkedin_post(export)
+        caption = build_caption_for_platform(platform, export)
 
     now_iso = datetime.now(timezone.utc).isoformat()
     edition.platforms[platform] = PlatformPublishState(
@@ -189,7 +206,7 @@ async def render_edition_platform(
         rendered_at=now_iso,
         error_message=None,
     )
-    edition.overall_status = "rendered"
+    edition.overall_status = compute_overall_status(edition.platforms)
     await social_editions_store.put_async(edition_id, edition)
     return edition, result, export
 
@@ -209,7 +226,7 @@ def build_review_embed(
         "failed": discord.Color.red(),
     }
     embed = discord.Embed(
-        title=f"🎬 ONR Weekly Video Review — {edition.edition_id} ({platform.title()})",
+        title=f"🎬 ONR Weekly Video Review — {edition.edition_id} ({_platform_display(platform)})",
         color=color_map.get(pstate.status, discord.Color.blurple()),
     )
 
@@ -221,7 +238,7 @@ def build_review_embed(
         mp4 = Path(pstate.rendered_mp4_path)
         size_mb = (mp4.stat().st_size / (1024 * 1024)) if mp4.is_file() else 0.0
         meta_lines.append(f"**Video:** `{mp4.name}` ({size_mb:.2f} MB)")
-    pub_mode = "LinkedIn API" if is_linkedin_configured() else "Manual Posting"
+    pub_mode = "LinkedIn API" if _is_api_publish_ready(platform) else "Manual Posting"
     meta_lines.append(f"**Publishing:** {pub_mode}")
     if pstate.external_post_url:
         meta_lines.append(f"**Live Post:** {pstate.external_post_url}")
@@ -231,7 +248,8 @@ def build_review_embed(
     header = "\n".join(meta_lines)
     caption = (pstate.caption_text or "").strip()
     if caption:
-        prefix = f"{header}\n\n**Post Caption**\n```text\n"
+        cap_heading = "Title & Description" if platform == "youtube" else "Post Caption"
+        prefix = f"{header}\n\n**{cap_heading}**\n```text\n"
         suffix = "\n```"
         max_cap = max(0, 4096 - len(prefix) - len(suffix))
         safe_caption = caption.replace("```", "``\u200b`")
@@ -310,7 +328,7 @@ class SocialReviewButton(
             )
             return
 
-        if self.action == "approve" and self.platform == "linkedin" and not is_linkedin_configured():
+        if self.action == "approve" and not _is_api_publish_ready(self.platform):
             edition = await social_editions_store.get_async(self.edition_id)
             if not edition or self.platform not in edition.platforms:
                 return await interaction.response.send_message(
@@ -345,8 +363,7 @@ class SocialReviewButton(
 
 def build_review_view(edition_id: str, platform: str, disabled: bool = False) -> discord.ui.View:
     view = discord.ui.View(timeout=None)
-    api_ready = (platform != "linkedin") or is_linkedin_configured()
-    approve_label = "✅ Approve & Publish" if api_ready else "✅ Mark Posted"
+    approve_label = "✅ Approve & Publish" if _is_api_publish_ready(platform) else "✅ Mark Posted"
     view.add_item(SocialReviewButton("approve", edition_id, platform, approve_label, discord.ButtonStyle.success, disabled).item)
     view.add_item(SocialReviewButton("edit", edition_id, platform, "✏️ Edit Caption", discord.ButtonStyle.primary, disabled).item)
     view.add_item(SocialReviewButton("rerender", edition_id, platform, "🔄 Re-render", discord.ButtonStyle.secondary, disabled).item)
@@ -356,9 +373,9 @@ def build_review_view(edition_id: str, platform: str, disabled: bool = False) ->
 
 class EditCaptionModal(discord.ui.Modal, title="Edit Social Post Caption"):
     caption_input = discord.ui.TextInput(
-        label="Post Caption (max 3000 chars)",
+        label="Post Caption",
         style=discord.TextStyle.paragraph,
-        max_length=LINKEDIN_MAX_CHARS,
+        max_length=YOUTUBE_MAX_CHARS,
         required=True,
     )
 
@@ -367,7 +384,10 @@ class EditCaptionModal(discord.ui.Modal, title="Edit Social Post Caption"):
         self.edition_id = edition_id
         self.platform = platform
         self.source_message = source_message
-        self.caption_input.default = current_caption[:LINKEDIN_MAX_CHARS]
+        max_chars = LINKEDIN_MAX_CHARS if platform == "linkedin" else YOUTUBE_MAX_CHARS
+        self.caption_input.label = f"Post Caption (max {max_chars} chars)"
+        self.caption_input.max_length = max_chars
+        self.caption_input.default = current_caption[:max_chars]
 
     async def on_submit(self, interaction: discord.Interaction):
         lock = _get_edition_lock(self.edition_id, self.platform)
@@ -410,7 +430,7 @@ class EditCaptionModal(discord.ui.Modal, title="Edit Social Post Caption"):
 class MarkPostedModal(discord.ui.Modal, title="Mark Video as Manually Posted"):
     post_url_input = discord.ui.TextInput(
         label="Live Post URL (optional)",
-        placeholder="https://www.linkedin.com/feed/update/... (or leave blank)",
+        placeholder="https://youtube.com/shorts/... or https://www.linkedin.com/feed/update/...",
         max_length=300,
         required=False,
     )
@@ -447,7 +467,7 @@ class MarkPostedModal(discord.ui.Modal, title="Mark Video as Manually Posted"):
             pstate.published_at = datetime.now(timezone.utc).isoformat()
             pstate.external_post_url = raw_url or None
             pstate.error_message = None
-            edition.overall_status = "published"
+            edition.overall_status = compute_overall_status(edition.platforms)
             await social_editions_store.put_async(self.edition_id, edition)
 
             export = await _load_export_optional(edition)
@@ -500,7 +520,7 @@ async def _handle_approve(interaction: discord.Interaction, edition: WeeklyVideo
         pstate.external_post_url = post_url
         pstate.published_at = datetime.now(timezone.utc).isoformat()
         pstate.error_message = None
-        edition.overall_status = "published"
+        edition.overall_status = compute_overall_status(edition.platforms)
         await social_editions_store.put_async(edition.edition_id, edition)
 
         export = await _load_export_optional(edition)
@@ -541,13 +561,13 @@ async def _handle_rerender(interaction: discord.Interaction, edition: WeeklyVide
             )
             dest_id = getattr(getattr(sent_msg, "channel", None), "id", None) or updated_ed.platforms[platform].review_thread_id or chan.id
             await interaction.followup.send(
-                f"✅ Re-rendered `{edition.edition_id}` and posted fresh preview in <#{dest_id}>.",
+                f"✅ Re-rendered `{edition.edition_id}` ({platform}) and posted fresh preview in <#{dest_id}>.",
                 ephemeral=True,
             )
         else:
-            await interaction.followup.send(f"✅ Re-rendered `{edition.edition_id}` (review channel not found).", ephemeral=True)
+            await interaction.followup.send(f"✅ Re-rendered `{edition.edition_id}` ({platform}) (review channel not found).", ephemeral=True)
     except Exception as e:
-        logger.exception(f"Re-render failed for {edition.edition_id}: {e}")
+        logger.exception(f"Re-render failed for {edition.edition_id} ({platform}): {e}")
         await interaction.followup.send(f"❌ Re-render failed: `{e}`", ephemeral=True)
 
 
@@ -558,7 +578,7 @@ async def _handle_reject(interaction: discord.Interaction, edition: WeeklyVideoE
         return
 
     pstate.status = "rejected"
-    edition.overall_status = "skipped"
+    edition.overall_status = compute_overall_status(edition.platforms)
     await social_editions_store.put_async(edition.edition_id, edition)
 
     export = await _load_export_optional(edition)
@@ -597,7 +617,7 @@ async def post_review_card(
                 logger.debug(f"Could not disable superseded review card {prev_msg_id}: {e}")
 
     pstate.status = "pending_approval"
-    edition.overall_status = "pending_approval"
+    edition.overall_status = compute_overall_status(edition.platforms)
     await social_editions_store.put_async(edition.edition_id, edition)
 
     if thread is None:
@@ -607,7 +627,7 @@ async def post_review_card(
         if isinstance(getattr(starter_msg, "id", None), int):
             pstate.review_starter_message_id = starter_msg.id
         try:
-            thread_name = f"Weekly Video {edition.edition_id} ({platform.title()})"[:100]
+            thread_name = f"Weekly Video {edition.edition_id} ({_platform_display(platform)})"[:100]
             thread = await starter_msg.create_thread(name=thread_name, auto_archive_duration=10080)
             if isinstance(getattr(thread, "id", None), int):
                 pstate.review_thread_id = thread.id
@@ -636,7 +656,7 @@ async def post_review_card(
     view = build_review_view(edition.edition_id, platform, disabled=False)
     target_dest = thread or channel
     sent_msg = await target_dest.send(
-        content="📣 **Weekly ONR Social Video Review**",
+        content=f"📣 **Weekly ONR {_platform_display(platform)} Review**",
         embed=embed,
         files=files,
         view=view,
@@ -671,43 +691,48 @@ class SocialPublishingCog(commands.GroupCog, group_name="onm-social", group_desc
         editions = await social_editions_store.list_all_async()
         processed = 0
         for ed in sorted(editions, key=lambda e: e.edition_id):
-            li = ed.platforms.get("linkedin")
-            if ed.overall_status != "data_ready" and not (li and li.status == "pending_render"):
+            pending_plats = [
+                plat for plat in sorted(ed.platforms.keys())
+                if ed.platforms[plat].status == "pending_render"
+            ]
+            if not pending_plats:
                 continue
-            lock = _get_edition_lock(ed.edition_id, "linkedin")
-            if lock.locked():
-                continue
-            async with lock:
-                fresh = await social_editions_store.get_async(ed.edition_id)
-                if not fresh:
+
+            for plat in pending_plats:
+                lock = _get_edition_lock(ed.edition_id, plat)
+                if lock.locked():
                     continue
-                fresh_li = fresh.platforms.get("linkedin")
-                if fresh.overall_status != "data_ready" and not (fresh_li and fresh_li.status == "pending_render"):
-                    continue
-                try:
-                    updated_ed, result, export = await render_edition_platform(fresh.edition_id, platform="linkedin")
-                    await post_review_card(
-                        review_chan,
-                        updated_ed,
-                        platform="linkedin",
-                        export=export,
-                        status_note=_audio_status_note(result),
-                    )
-                    processed += 1
-                except Exception as e:
-                    logger.exception(f"Failed rendering pending edition {fresh.edition_id}: {e}")
-                    fresh.overall_status = "failed"
-                    pstate = fresh.platforms.setdefault("linkedin", PlatformPublishState())
-                    pstate.status = "failed"
-                    pstate.error_message = str(e)
-                    await social_editions_store.put_async(fresh.edition_id, fresh)
+                async with lock:
+                    fresh = await social_editions_store.get_async(ed.edition_id)
+                    if not fresh:
+                        continue
+                    fresh_p = fresh.platforms.get(plat)
+                    if not fresh_p or fresh_p.status != "pending_render":
+                        continue
                     try:
-                        await review_chan.send(
-                            f"⚠️ Failed to render weekly social video `{fresh.edition_id}`: `{e}`\n"
-                            f"Fix the issue and run `/onm-social render edition_id:{fresh.edition_id}`."
+                        updated_ed, result, export = await render_edition_platform(fresh.edition_id, platform=plat)
+                        await post_review_card(
+                            review_chan,
+                            updated_ed,
+                            platform=plat,
+                            export=export,
+                            status_note=_audio_status_note(result),
                         )
-                    except Exception:
-                        pass
+                        processed += 1
+                    except Exception as e:
+                        logger.exception(f"Failed rendering pending edition {fresh.edition_id} ({plat}): {e}")
+                        pstate = fresh.platforms.setdefault(plat, PlatformPublishState())
+                        pstate.status = "failed"
+                        pstate.error_message = str(e)
+                        fresh.overall_status = compute_overall_status(fresh.platforms)
+                        await social_editions_store.put_async(fresh.edition_id, fresh)
+                        try:
+                            await review_chan.send(
+                                f"⚠️ Failed to render weekly social video `{fresh.edition_id}` ({plat}): `{e}`\n"
+                                f"Fix the issue and run `/onm-social render edition_id:{fresh.edition_id} platform:{plat}`."
+                            )
+                        except Exception:
+                            pass
         return processed
 
     @tasks.loop(minutes=15)
@@ -728,71 +753,130 @@ class SocialPublishingCog(commands.GroupCog, group_name="onm-social", group_desc
 
             lines = ["**Recent Weekly Social Editions:**"]
             for ed in sorted(editions, key=lambda e: e.edition_id, reverse=True)[:10]:
-                li = ed.platforms.get("linkedin")
-                li_str = li.status if li else "none"
-                url_str = f" ([Post](<{li.external_post_url}>))" if li and li.external_post_url else ""
+                if ed.platforms:
+                    plat_parts = []
+                    for pname, pst in sorted(ed.platforms.items()):
+                        url_str = f" ([Post](<{pst.external_post_url}>))" if pst.external_post_url else ""
+                        plat_parts.append(f"{_platform_display(pname)}: `{pst.status}`{url_str}")
+                    plat_summary = " | ".join(plat_parts)
+                else:
+                    plat_summary = "none"
                 lines.append(
-                    f"- `{ed.edition_id}` | Overall: **{ed.overall_status}** | LinkedIn: `{li_str}` | Papers: {len(ed.featured_arxiv_ids)}{url_str}"
+                    f"- `{ed.edition_id}` | Overall: **{ed.overall_status}** | {plat_summary} | Papers: {len(ed.featured_arxiv_ids)}"
                 )
             await interaction.response.send_message("\n".join(lines), ephemeral=True)
         except Exception as e:
             await report_error(interaction, e, "Failed to list social editions")
 
     @app_commands.command(name="render", description="Render (or re-render) a weekly edition and post for review.")
-    @app_commands.describe(edition_id="Edition date ID (e.g. 2026-12-15)", keep_caption="Preserve edited caption (default: False)")
+    @app_commands.describe(
+        edition_id="Edition date ID (e.g. 2026-12-15)",
+        platform="Target platform (default: all configured platforms)",
+        keep_caption="Preserve edited caption (default: False)",
+    )
+    @app_commands.choices(platform=PLATFORM_CHOICES)
     @require_any_clearance(*SOCIAL_ALLOWED_ROLES, guild_only=True)
-    async def social_render(self, interaction: discord.Interaction, edition_id: str, keep_caption: bool = False):
+    async def social_render(
+        self,
+        interaction: discord.Interaction,
+        edition_id: str,
+        platform: str = "all",
+        keep_caption: bool = False,
+    ):
         try:
             await interaction.response.defer(ephemeral=True)
-            lock = _get_edition_lock(edition_id, "linkedin")
-            if lock.locked():
-                return await interaction.followup.send(
-                    f"⏳ Edition `{edition_id}` is already being rendered or published.", ephemeral=True
-                )
-            async with lock:
-                edition, result, export = await render_edition_platform(
-                    edition_id, platform="linkedin", keep_existing_caption=keep_caption
-                )
-                chan = resolve_text_channel(interaction.guild, config.SOCIAL_MEDIA_CHANNEL)
-                if not chan:
-                    return await interaction.followup.send(
-                        f"✅ Rendered `{result.out_mp4.name}` ({result.duration_seconds:.1f}s), but review channel `{config.SOCIAL_MEDIA_CHANNEL}` was not found.",
-                        ephemeral=True,
+            edition = await social_editions_store.get_async(edition_id)
+            if not edition:
+                return await interaction.followup.send(f"❌ Edition `{edition_id}` not found.", ephemeral=True)
+
+            targets = (
+                list(dict.fromkeys(list(edition.platforms.keys()) + list(config.SOCIAL_VIDEO_PLATFORMS)))
+                if platform == "all"
+                else [platform]
+            )
+            chan = resolve_text_channel(interaction.guild, config.SOCIAL_MEDIA_CHANNEL)
+            summary_lines: list[str] = []
+
+            for plat in targets:
+                lock = _get_edition_lock(edition_id, plat)
+                if lock.locked():
+                    summary_lines.append(f"⏳ `{plat}` is already being rendered or published.")
+                    continue
+                async with lock:
+                    updated_ed, result, export = await render_edition_platform(
+                        edition_id, platform=plat, keep_existing_caption=keep_caption
                     )
-                sent_msg = await post_review_card(
-                    chan,
-                    edition,
-                    platform="linkedin",
-                    export=export,
-                    status_note=_audio_status_note(result),
-                )
-                dest_id = getattr(getattr(sent_msg, "channel", None), "id", None) or edition.platforms["linkedin"].review_thread_id or chan.id
-                audio_tag = f" | 🎵 `{result.audio_track}`" if result.audio_track else " | ⚠️ silent audio (no MP3 found)"
-                await interaction.followup.send(
-                    f"✅ Rendered `{result.out_mp4.name}` ({result.duration_seconds:.1f}s{audio_tag}) and posted HITL review card in <#{dest_id}>.",
-                    ephemeral=True,
-                )
+                    audio_tag = f"🎵 `{result.audio_track}`" if result.audio_track else "⚠️ silent audio"
+                    if not chan:
+                        summary_lines.append(
+                            f"✅ `{plat}`: rendered `{result.out_mp4.name}` ({result.duration_seconds:.1f}s, {audio_tag}; review channel not found)"
+                        )
+                    else:
+                        sent_msg = await post_review_card(
+                            chan,
+                            updated_ed,
+                            platform=plat,
+                            export=export,
+                            status_note=_audio_status_note(result),
+                        )
+                        dest_id = (
+                            getattr(getattr(sent_msg, "channel", None), "id", None)
+                            or updated_ed.platforms[plat].review_thread_id
+                            or chan.id
+                        )
+                        summary_lines.append(
+                            f"✅ `{plat}`: rendered `{result.out_mp4.name}` ({result.duration_seconds:.1f}s, {audio_tag}) → <#{dest_id}>"
+                        )
+
+            await interaction.followup.send("\n".join(summary_lines), ephemeral=True)
         except Exception as e:
             await report_error(interaction, e, f"Failed to render edition `{edition_id}`")
 
     @app_commands.command(name="post-review", description="Re-post the HITL review card for an already-rendered edition.")
-    @app_commands.describe(edition_id="Edition date ID (e.g. 2026-12-15)")
+    @app_commands.describe(
+        edition_id="Edition date ID (e.g. 2026-12-15)",
+        platform="Target platform (default: all rendered platforms)",
+    )
+    @app_commands.choices(platform=PLATFORM_CHOICES)
     @require_any_clearance(*SOCIAL_ALLOWED_ROLES, guild_only=True)
-    async def social_post_review(self, interaction: discord.Interaction, edition_id: str):
+    async def social_post_review(
+        self,
+        interaction: discord.Interaction,
+        edition_id: str,
+        platform: str = "all",
+    ):
         try:
             await interaction.response.defer(ephemeral=True)
-            lock = _get_edition_lock(edition_id, "linkedin")
-            async with lock:
-                edition = await social_editions_store.get_async(edition_id)
-                if not edition or "linkedin" not in edition.platforms:
-                    return await interaction.followup.send(f"❌ Edition `{edition_id}` not found.", ephemeral=True)
-                chan = resolve_text_channel(interaction.guild, config.SOCIAL_MEDIA_CHANNEL)
-                if not chan:
-                    return await interaction.followup.send(f"❌ Review channel `{config.SOCIAL_MEDIA_CHANNEL}` not found.", ephemeral=True)
-                export = await _load_export_optional(edition)
-                sent_msg = await post_review_card(chan, edition, platform="linkedin", export=export)
-                dest_id = getattr(getattr(sent_msg, "channel", None), "id", None) or edition.platforms["linkedin"].review_thread_id or chan.id
-                await interaction.followup.send(f"✅ Posted review card for `{edition_id}` in <#{dest_id}>.", ephemeral=True)
+            edition = await social_editions_store.get_async(edition_id)
+            if not edition or not edition.platforms:
+                return await interaction.followup.send(f"❌ Edition `{edition_id}` not found.", ephemeral=True)
+            chan = resolve_text_channel(interaction.guild, config.SOCIAL_MEDIA_CHANNEL)
+            if not chan:
+                return await interaction.followup.send(
+                    f"❌ Review channel `{config.SOCIAL_MEDIA_CHANNEL}` not found.", ephemeral=True
+                )
+
+            targets = list(edition.platforms.keys()) if platform == "all" else [platform]
+            posted_lines: list[str] = []
+            for plat in targets:
+                if plat not in edition.platforms:
+                    posted_lines.append(f"⚠️ `{plat}` has not been rendered for `{edition_id}` yet.")
+                    continue
+                lock = _get_edition_lock(edition_id, plat)
+                async with lock:
+                    fresh = await social_editions_store.get_async(edition_id)
+                    if not fresh or plat not in fresh.platforms:
+                        continue
+                    export = await _load_export_optional(fresh)
+                    sent_msg = await post_review_card(chan, fresh, platform=plat, export=export)
+                    dest_id = (
+                        getattr(getattr(sent_msg, "channel", None), "id", None)
+                        or fresh.platforms[plat].review_thread_id
+                        or chan.id
+                    )
+                    posted_lines.append(f"✅ Posted `{plat}` review card for `{edition_id}` in <#{dest_id}>.")
+
+            await interaction.followup.send("\n".join(posted_lines), ephemeral=True)
         except Exception as e:
             await report_error(interaction, e, f"Failed to post review for `{edition_id}`")
 

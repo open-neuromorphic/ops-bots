@@ -201,6 +201,9 @@ _raw_social_channel: int | str = get_conf(
     get_conf("social_publishing.social_media_channel", "social-media"),
 )
 SOCIAL_MEDIA_CHANNEL: int | str = _resolve_channel_ref(_raw_social_channel)
+SOCIAL_VIDEO_PLATFORMS: list[str] = list(
+    get_conf("social_publishing.platforms", ["linkedin", "youtube"])
+)
 LINKEDIN_ACCESS_TOKEN: str | None = settings.LINKEDIN_ACCESS_TOKEN
 LINKEDIN_AUTHOR_URN: str | None = settings.LINKEDIN_AUTHOR_URN
 LINKEDIN_API_VERSION: str = str(get_conf("social_publishing.linkedin_api_version", "202611"))

@@ -87,6 +87,7 @@
   },
   "social_publishing": {
     "review_channel": "social-media",
+    "platforms": ["linkedin", "youtube"],
     "discord_invite_url": "https://discord.gg/Xr5jzTQSpC",
     "linkedin_author_urn": "urn:li:organization:00000000",
     "video_fps": 30,
