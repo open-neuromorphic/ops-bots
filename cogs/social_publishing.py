@@ -65,6 +65,16 @@ async def _load_export_optional(edition: WeeklyVideoEdition) -> WeeklyTopPapersE
     return None
 
 
+def _audio_status_note(result: VideoRenderResult, prefix: str | None = None) -> str | None:
+    if result.audio_track:
+        audio_line = f"🎵 Audio: `{result.audio_track}`"
+    else:
+        audio_line = "⚠️ No MP3 found in `pipeline/video/assets/audio/` — rendered with silent audio."
+    if prefix:
+        return f"{prefix}\n{audio_line}"
+    return audio_line
+
+
 def _build_starter_content(
     edition: WeeklyVideoEdition,
     platform: str,
@@ -221,7 +231,6 @@ def build_review_embed(
     header = "\n".join(meta_lines)
     caption = (pstate.caption_text or "").strip()
     if caption:
-        # Place the full caption in embed.description (4,096-char cap) so LinkedIn posts stay untruncated and copyable.
         prefix = f"{header}\n\n**Post Caption**\n```text\n"
         suffix = "\n```"
         max_cap = max(0, 4096 - len(prefix) - len(suffix))
@@ -518,7 +527,7 @@ async def _handle_rerender(interaction: discord.Interaction, edition: WeeklyVide
         await interaction.followup.send("⚠️ Already published; cannot re-render.", ephemeral=True)
         return
     try:
-        updated_ed, _, export = await render_edition_platform(
+        updated_ed, result, export = await render_edition_platform(
             edition.edition_id, platform=platform, keep_existing_caption=True
         )
         chan = resolve_text_channel(interaction.guild, config.SOCIAL_MEDIA_CHANNEL)
@@ -528,7 +537,7 @@ async def _handle_rerender(interaction: discord.Interaction, edition: WeeklyVide
                 updated_ed,
                 platform,
                 export=export,
-                status_note=f"🔄 Re-rendered by {interaction.user.mention}.",
+                status_note=_audio_status_note(result, f"🔄 Re-rendered by {interaction.user.mention}."),
             )
             dest_id = getattr(getattr(sent_msg, "channel", None), "id", None) or updated_ed.platforms[platform].review_thread_id or chan.id
             await interaction.followup.send(
@@ -676,8 +685,14 @@ class SocialPublishingCog(commands.GroupCog, group_name="onm-social", group_desc
                 if fresh.overall_status != "data_ready" and not (fresh_li and fresh_li.status == "pending_render"):
                     continue
                 try:
-                    updated_ed, _, export = await render_edition_platform(fresh.edition_id, platform="linkedin")
-                    await post_review_card(review_chan, updated_ed, platform="linkedin", export=export)
+                    updated_ed, result, export = await render_edition_platform(fresh.edition_id, platform="linkedin")
+                    await post_review_card(
+                        review_chan,
+                        updated_ed,
+                        platform="linkedin",
+                        export=export,
+                        status_note=_audio_status_note(result),
+                    )
                     processed += 1
                 except Exception as e:
                     logger.exception(f"Failed rendering pending edition {fresh.edition_id}: {e}")
@@ -744,10 +759,17 @@ class SocialPublishingCog(commands.GroupCog, group_name="onm-social", group_desc
                         f"✅ Rendered `{result.out_mp4.name}` ({result.duration_seconds:.1f}s), but review channel `{config.SOCIAL_MEDIA_CHANNEL}` was not found.",
                         ephemeral=True,
                     )
-                sent_msg = await post_review_card(chan, edition, platform="linkedin", export=export)
+                sent_msg = await post_review_card(
+                    chan,
+                    edition,
+                    platform="linkedin",
+                    export=export,
+                    status_note=_audio_status_note(result),
+                )
                 dest_id = getattr(getattr(sent_msg, "channel", None), "id", None) or edition.platforms["linkedin"].review_thread_id or chan.id
+                audio_tag = f" | 🎵 `{result.audio_track}`" if result.audio_track else " | ⚠️ silent audio (no MP3 found)"
                 await interaction.followup.send(
-                    f"✅ Rendered `{result.out_mp4.name}` ({result.duration_seconds:.1f}s) and posted HITL review card in <#{dest_id}>.",
+                    f"✅ Rendered `{result.out_mp4.name}` ({result.duration_seconds:.1f}s{audio_tag}) and posted HITL review card in <#{dest_id}>.",
                     ephemeral=True,
                 )
         except Exception as e:

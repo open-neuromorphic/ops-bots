@@ -7,7 +7,7 @@ from pydantic import ValidationError
 import config
 from models.onr import WeeklyTopPaperItem, WeeklyTopPapersExport, WeeklyWindow
 from models.social import PlatformPublishState, VideoRenderResult, WeeklyVideoEdition
-from pipeline.video.caption import build_linkedin_post
+from pipeline.video.caption import LINKEDIN_MAX_CHARS, build_linkedin_post
 from pipeline.video import renderer
 from services.arxiv import is_permissive_open_license
 
@@ -125,11 +125,13 @@ def test_social_models_serialization_and_state_transitions(tmp_path):
         duration_seconds=35.0,
         slide_names=["00_intro.png", "01_paper.png", "99_cta.png"],
         file_size_bytes=123456,
+        audio_track="track.mp3",
     )
-    assert VideoRenderResult.model_validate_json(res.model_dump_json()).duration_seconds == 35.0
+    rt = VideoRenderResult.model_validate_json(res.model_dump_json())
+    assert rt.duration_seconds == 35.0 and rt.audio_track == "track.mp3"
 
 
-def test_build_linkedin_post_renders_ranked_papers_excludes_nc_nd_and_cta():
+def test_build_linkedin_post_renders_ranked_papers_music_credit_and_preserves_credit_on_long_posts():
     base = _sample_export()
     nc_item = base.items[0].model_copy(
         update={
@@ -155,14 +157,59 @@ def test_build_linkedin_post_renders_ranked_papers_excludes_nc_nd_and_cta():
     assert "0 votes" not in post
     assert "https://discord.gg/Xr5jzTQSpC" in post
     assert "#research-feed" in post and "#research" in post and "7-day" in post
-    assert len(post) <= 3000
+    assert "Osynthw" in post
+    assert "https://pixabay.com/music/synthwave-inspiring-optimistic-80s-synth-pop-345070/" in post
+    assert len(post) <= LINKEDIN_MAX_CHARS
+
+    silent_post = build_linkedin_post(export, music_credit="")
+    assert "pixabay.com" not in silent_post
+
+    long_authors = [f"VeryLongAuthorName{i} Surname{i}" for i in range(12)]
+    dense_items = [
+        base.items[0].model_copy(
+            update={"rank": idx, "arxiv_id": f"2612.0001{idx}", "title": "A" * 240, "authors": long_authors}
+        )
+        for idx in range(1, 6)
+    ]
+    dense_post = build_linkedin_post(base.model_copy(update={"items": dense_items}))
+    assert len(dense_post) <= LINKEDIN_MAX_CHARS
+    assert "https://pixabay.com/music/synthwave-inspiring-optimistic-80s-synth-pop-345070/" in dense_post
 
     assert "https://discord.gg/custom" in build_linkedin_post(export, discord_url="https://discord.gg/custom")
     empty_post = build_linkedin_post(_sample_export(items=[]))
-    assert "Top 5" in empty_post and "https://discord.gg/Xr5jzTQSpC" in empty_post
+    assert "Top 5" in empty_post and "https://discord.gg/Xr5jzTQSpC" in empty_post and "Osynthw" in empty_post
 
 
-def test_build_ffmpeg_command_single_and_multi_slide(tmp_path):
+def test_find_audio_track_precedence_and_error_handling(tmp_path, monkeypatch):
+    audio_dir = tmp_path / "audio"
+    audio_dir.mkdir()
+    monkeypatch.setattr(renderer, "asset_path", lambda *parts: audio_dir if parts == ("audio",) else tmp_path / Path(*parts))
+    monkeypatch.setattr(config, "SOCIAL_VIDEO_AUDIO_PATH", None)
+
+    assert renderer.find_audio_track() is None
+
+    other_mp3 = audio_dir / "custom_synth.mp3"
+    other_mp3.write_bytes(b"mp3-other")
+    assert renderer.find_audio_track() == other_mp3.resolve()
+
+    pref_mp3 = audio_dir / "inspiring-optimistic-80s-synth-pop-345070.mp3"
+    pref_mp3.write_bytes(b"mp3-pref")
+    assert renderer.find_audio_track() == pref_mp3.resolve()
+
+    conf_mp3 = tmp_path / "configured.mp3"
+    conf_mp3.write_bytes(b"mp3-conf")
+    monkeypatch.setattr(config, "SOCIAL_VIDEO_AUDIO_PATH", str(conf_mp3))
+    assert renderer.find_audio_track() == conf_mp3.resolve()
+
+    explicit_mp3 = tmp_path / "explicit.mp3"
+    explicit_mp3.write_bytes(b"mp3-exp")
+    assert renderer.find_audio_track(explicit_mp3) == explicit_mp3.resolve()
+
+    with pytest.raises(FileNotFoundError):
+        renderer.find_audio_track(tmp_path / "nonexistent.mp3")
+
+
+def test_build_ffmpeg_command_silent_no_audio_and_music_track(tmp_path):
     slides = [
         (tmp_path / "00_intro.png", 4.5),
         (tmp_path / "01_paper.png", 5.8),
@@ -178,10 +225,25 @@ def test_build_ffmpeg_command_single_and_multi_slide(tmp_path):
         xfade_s=0.50, silent_audio=True, crf=18, ffmpeg_bin="/usr/bin/ffmpeg",
     )
     assert cmd[0] == "/usr/bin/ffmpeg" and "libx264" in cmd and "+faststart" in cmd and str(out_mp4) == cmd[-1]
+    assert "anullsrc=channel_layout=stereo:sample_rate=48000" in cmd
     fc = cmd[cmd.index("-filter_complex") + 1]
     assert "[0:v]fps=30,format=yuv420p,setsar=1[v0]" in fc
     assert "[v0][v1]xfade=transition=smoothleft:duration=0.500:offset=4.000[xf1]" in fc
     assert "[xf1][v2]xfade=transition=smoothleft:duration=0.500:offset=9.300[vout]" in fc
+
+    music_mp3 = tmp_path / "bgm.mp3"
+    music_cmd = renderer.build_ffmpeg_command(
+        slides=slides, out_mp4=out_mp4, fps=30, transition="smoothleft",
+        xfade_s=0.50, silent_audio=True, audio_path=music_mp3, audio_volume=0.55,
+        crf=18, ffmpeg_bin="/usr/bin/ffmpeg",
+    )
+    assert "anullsrc=channel_layout=stereo:sample_rate=48000" not in music_cmd
+    assert "-vn" in music_cmd and "-stream_loop" in music_cmd and str(music_mp3) in music_cmd
+    assert "[aout]" in music_cmd and "192k" in music_cmd
+    m_fc = music_cmd[music_cmd.index("-filter_complex") + 1]
+    assert "[3:a]atrim=0:13.800,asetpts=PTS-STARTPTS" in m_fc
+    assert "volume=0.55" in m_fc
+    assert "afade=t=in:st=0:d=0.500,afade=t=out:st=12.300:d=1.500[aout]" in m_fc
 
     single_cmd = renderer.build_ffmpeg_command([(tmp_path / "00_intro.png", 4.5)], out_mp4, silent_audio=False)
     assert single_cmd[single_cmd.index("-filter_complex") + 1] == "[0:v]fps=30,format=yuv420p,setsar=1[vout]"
@@ -248,16 +310,21 @@ def test_render_slides_async_uses_async_playwright_and_cleans_temp_html(tmp_path
 def test_stitch_slides_async_and_error_cleanup(tmp_path):
     slides = [(tmp_path / "00_intro.png", 4.5), (tmp_path / "99_cta.png", 4.5)]
     out_mp4 = tmp_path / "out.mp4"
+    bgm = tmp_path / "bgm.mp3"
+    bgm.write_bytes(b"MP3")
 
     ok_proc = MagicMock(returncode=0, communicate=AsyncMock(return_value=(b"", b"")))
     with patch("pipeline.video.renderer.find_ffmpeg_executable", return_value="/usr/bin/ffmpeg"), \
+         patch("pipeline.video.renderer.find_audio_track", return_value=bgm), \
          patch("pipeline.video.renderer.asyncio.create_subprocess_exec", AsyncMock(return_value=ok_proc)) as mock_exec:
         assert asyncio.run(renderer.stitch_slides_async(slides, out_mp4)) == out_mp4
     assert mock_exec.await_args.args[0] == "/usr/bin/ffmpeg"
+    assert str(bgm) in mock_exec.await_args.args
 
     out_mp4.write_bytes(b"corrupt partial")
     fail_proc = MagicMock(returncode=1, communicate=AsyncMock(return_value=(b"", b"Invalid filtergraph")))
     with patch("pipeline.video.renderer.find_ffmpeg_executable", return_value="/usr/bin/ffmpeg"), \
+         patch("pipeline.video.renderer.find_audio_track", return_value=None), \
          patch("pipeline.video.renderer.asyncio.create_subprocess_exec", AsyncMock(return_value=fail_proc)):
         with pytest.raises(RuntimeError, match="Invalid filtergraph"):
             asyncio.run(renderer.stitch_slides_async(slides, out_mp4))
@@ -267,6 +334,8 @@ def test_stitch_slides_async_and_error_cleanup(tmp_path):
 def test_render_video_edition_async_end_to_end_and_lock_serialization(tmp_path):
     export_dict = _sample_export().model_dump()
     timeline = []
+    bgm = tmp_path / "synth.mp3"
+    bgm.write_bytes(b"MP3")
 
     async def fake_render_slides(data, stills_dir, **kwargs):
         tag = kwargs.get("discord_url") or "run"
@@ -285,7 +354,8 @@ def test_render_video_edition_async_end_to_end_and_lock_serialization(tmp_path):
 
     async def _run_concurrent():
         with patch("pipeline.video.renderer.render_slides_async", side_effect=fake_render_slides), \
-             patch("pipeline.video.renderer.stitch_slides_async", side_effect=fake_stitch):
+             patch("pipeline.video.renderer.stitch_slides_async", side_effect=fake_stitch), \
+             patch("pipeline.video.renderer.find_audio_track", return_value=bgm):
             return await asyncio.gather(
                 renderer.render_video_edition_async(export_dict, tmp_path / "a.mp4", discord_url="A"),
                 renderer.render_video_edition_async(export_dict, tmp_path / "b.mp4", discord_url="B"),
@@ -294,13 +364,15 @@ def test_render_video_edition_async_end_to_end_and_lock_serialization(tmp_path):
     r1, _ = asyncio.run(_run_concurrent())
     assert timeline == ["start:A", "end:a", "start:B", "end:b"]
     assert r1.stills_dir is None and r1.duration_seconds == pytest.approx(8.5) and r1.file_size_bytes == 2048
+    assert r1.audio_track == "synth.mp3"
     assert not list(tmp_path.glob(".onm_stills_*"))
 
     kept_stills = tmp_path / "kept_stills"
     with patch("pipeline.video.renderer.render_slides_async", side_effect=fake_render_slides), \
-         patch("pipeline.video.renderer.stitch_slides_async", side_effect=fake_stitch):
+         patch("pipeline.video.renderer.stitch_slides_async", side_effect=fake_stitch), \
+         patch("pipeline.video.renderer.find_audio_track", return_value=None):
         r3 = asyncio.run(renderer.render_video_edition_async(export_dict, tmp_path / "kept.mp4", stills_dir=kept_stills))
-    assert r3.stills_dir == kept_stills and (kept_stills / "00_intro.png").is_file()
+    assert r3.stills_dir == kept_stills and (kept_stills / "00_intro.png").is_file() and r3.audio_track is None
 
 
 def test_load_stills_from_dir_and_config_social_defaults(tmp_path):
@@ -317,3 +389,5 @@ def test_load_stills_from_dir_and_config_social_defaults(tmp_path):
     assert config.SOCIAL_VIDEOS_DIR.endswith("social_videos")
     assert config.DISCORD_INVITE_URL.startswith("https://discord.gg/")
     assert config.SOCIAL_MEDIA_CHANNEL is not None
+    assert config.SOCIAL_VIDEO_AUDIO_VOLUME == pytest.approx(0.55)
+    assert "pixabay.com/music/" in config.SOCIAL_VIDEO_MUSIC_CREDIT

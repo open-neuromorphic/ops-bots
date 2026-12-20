@@ -26,7 +26,7 @@ from pipeline.onr.weekly_digest import (
     get_tuesday_cohort_bounds,
     rank_weekly_items,
 )
-from pipeline.video.caption import build_linkedin_post
+from pipeline.video.caption import build_caption_for_platform
 from pipeline.video.formats import FORMATS
 from pipeline.video.renderer import render_slides_async, render_video_edition_async
 from services.arxiv import clean_latex, format_license_uri, is_permissive_open_license
@@ -292,18 +292,29 @@ async def _run(args: argparse.Namespace) -> None:
     else:
         out_mp4 = out_dir / f"preview_{args.target}.mp4"
         res = await render_video_edition_async(
-            data=data, out_mp4=out_mp4, stills_dir=stills_dir, target=args.target
+            data=data,
+            out_mp4=out_mp4,
+            stills_dir=stills_dir,
+            target=args.target,
+            silent_audio=not args.no_audio,
+            audio_path=args.audio,
+            audio_volume=args.audio_volume,
         )
         size_mb = res.file_size_bytes / (1024 * 1024)
         print(f"\n🎬 Rendered MP4: {res.out_mp4} ({len(res.slide_names)} slides, {res.duration_seconds:.1f}s, {size_mb:.2f} MB)")
+        if res.audio_track:
+            print(f"🎵 Audio Track: {res.audio_track} (vol={args.audio_volume:.2f})")
+        elif not args.no_audio:
+            print("⚠️ Audio Track: silent fallback (place MP3 into pipeline/video/assets/audio/ to mix music)")
         print(f"🖼️ Stills saved: {stills_dir}")
         open_target = res.out_mp4
 
-    caption = build_linkedin_post(export)
-    cap_path = out_dir / "caption.txt"
+    credit_arg = "" if (args.no_audio and not args.audio) else None
+    caption = build_caption_for_platform(args.target, export, music_credit=credit_arg)
+    cap_path = out_dir / f"caption_{args.target}.txt"
     cap_path.write_text(caption + "\n", encoding="utf-8")
     print(f"📝 Caption saved: {cap_path} ({len(caption)} chars)\n")
-    print("--- LINKEDIN CAPTION PREVIEW ---")
+    print(f"--- {args.target.upper()} CAPTION PREVIEW ---")
     print(caption)
 
     if args.open:
@@ -326,6 +337,9 @@ def main() -> None:
     parser.add_argument("--limit", type=int, default=5, help="Max papers to feature (default: 5).")
     parser.add_argument("--target", default="linkedin", choices=sorted(FORMATS.keys()), help="Video format target.")
     parser.add_argument("--stills-only", action="store_true", help="Only render PNG stills (skips FFmpeg stitching).")
+    parser.add_argument("--audio", default=None, help="Optional audio file path (auto-discovers pipeline/video/assets/audio/ by default).")
+    parser.add_argument("--audio-volume", type=float, default=config.SOCIAL_VIDEO_AUDIO_VOLUME, help="Background music volume multiplier.")
+    parser.add_argument("--no-audio", action="store_true", help="Omit audio stream entirely.")
     parser.add_argument("--out-dir", default="tmp/weekly_preview", help="Output scratch directory (default: tmp/weekly_preview).")
     parser.add_argument("--open", action="store_true", help="Open rendered video (or stills folder) via xdg-open/open.")
     args = parser.parse_args()

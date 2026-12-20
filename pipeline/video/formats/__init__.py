@@ -1,9 +1,10 @@
 from __future__ import annotations
 
-from pipeline.video.formats import linkedin
+from pipeline.video.formats import linkedin, youtube
 
 FORMATS = {
     "linkedin": linkedin,
+    "youtube": youtube,
 }
 
 
