@@ -5,6 +5,7 @@ from pathlib import Path
 from core.manifest import BOTS, CORE_FILES
 from generate_context import (
     PROJECT_ROOT,
+    build_ai_directive,
     find_relevant_files,
     get_bot_allowed_paths,
     is_path_in_bot_scope,
@@ -167,3 +168,14 @@ def test_generate_context_secret_handling():
         target = PROJECT_ROOT / rel
         if target.is_file():
             assert should_skip_content(target.name, target.read_text(encoding="utf-8")) is False
+
+
+def test_generate_context_no_tests_excludes_test_suite():
+    all_repo_files = walk_repo_files(PROJECT_ROOT)
+    with_tests = find_relevant_files(all_repo_files, exclude_tests=False)
+    without_tests = find_relevant_files(all_repo_files, exclude_tests=True)
+
+    assert any(p.relative_to(PROJECT_ROOT).as_posix().startswith("tests/") for p in with_tests)
+    assert not any(p.relative_to(PROJECT_ROOT).as_posix().startswith("tests/") for p in without_tests)
+    assert (PROJECT_ROOT / "config.py") in without_tests
+    assert "no-tests" in build_ai_directive(exclude_tests=True)

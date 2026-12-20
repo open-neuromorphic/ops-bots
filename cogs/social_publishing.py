@@ -16,6 +16,7 @@ import config
 from models.onr import WeeklyTopPapersExport
 from models.social import PlatformPublishState, VideoRenderResult, WeeklyVideoEdition, compute_overall_status
 from pipeline.video.caption import (
+    BLUESKY_THREAD_MAX_CHARS,
     LINKEDIN_MAX_CHARS,
     YOUTUBE_MAX_CHARS,
     build_caption_for_platform,
@@ -24,6 +25,7 @@ from pipeline.video.caption import (
 from pipeline.video.formats import FORMATS
 from pipeline.video.renderer import render_video_edition_async
 from pipeline.video.slides_common import fmt_window
+from services.bluesky import is_bluesky_configured, parse_bluesky_thread, publish_bluesky_video_thread
 from services.linkedin import is_linkedin_configured, publish_linkedin_video
 from services.state_store import TypedStateStore
 from services.youtube import (
@@ -52,11 +54,16 @@ PLATFORM_CHOICES = [
     app_commands.Choice(name="All Configured Platforms", value="all"),
     app_commands.Choice(name="LinkedIn (4:5)", value="linkedin"),
     app_commands.Choice(name="YouTube Shorts (9:16)", value="youtube"),
+    app_commands.Choice(name="Bluesky (4:5 + Thread)", value="bluesky"),
 ]
 
 
 def _platform_display(platform: str) -> str:
-    return {"linkedin": "LinkedIn", "youtube": "YouTube Shorts"}.get(platform, platform.title())
+    return {
+        "linkedin": "LinkedIn",
+        "youtube": "YouTube Shorts",
+        "bluesky": "Bluesky",
+    }.get(platform, platform.title())
 
 
 def _is_api_publish_ready(platform: str) -> bool:
@@ -64,6 +71,8 @@ def _is_api_publish_ready(platform: str) -> bool:
         return is_linkedin_configured()
     if platform == "youtube":
         return is_youtube_configured()
+    if platform == "bluesky":
+        return is_bluesky_configured()
     return False
 
 
@@ -72,6 +81,8 @@ def _publishing_mode_label(platform: str) -> str:
         return "LinkedIn API"
     if platform == "youtube" and is_youtube_configured():
         return f"YouTube API ({config.YOUTUBE_PRIVACY_STATUS})"
+    if platform == "bluesky" and is_bluesky_configured():
+        return f"Bluesky API (@{config.BLUESKY_HANDLE})"
     return "Manual Posting"
 
 
@@ -92,6 +103,13 @@ def _resolve_slide1_thumbnail(pstate: PlatformPublishState, platform: str) -> Pa
             if pngs:
                 return pngs[0]
     return None
+
+
+def _build_video_alt_text(edition: WeeklyVideoEdition, export: WeeklyTopPapersExport | None) -> str:
+    if export and export.items:
+        titles = "; ".join(f"#{it.rank} {it.title}" for it in export.items[:5])
+        return f"Open Neuromorphic Weekly Top {len(export.items)} open-access neuromorphic papers ({edition.edition_id}): {titles}"[:1000]
+    return f"Open Neuromorphic Weekly Top Papers video ({edition.edition_id})"
 
 
 def _get_edition_lock(edition_id: str, platform: str) -> asyncio.Lock:
@@ -301,7 +319,10 @@ def build_review_embed(
     header = "\n".join(meta_lines)
     caption = (pstate.caption_text or "").strip()
     if caption:
-        cap_heading = "Title & Description" if platform == "youtube" else "Post Caption"
+        cap_heading = {
+            "youtube": "Title & Description",
+            "bluesky": "Bluesky Thread (separated by ---)",
+        }.get(platform, "Post Caption")
         prefix = f"{header}\n\n**{cap_heading}**\n```text\n"
         suffix = "\n```"
         max_cap = max(0, 4096 - len(prefix) - len(suffix))
@@ -441,7 +462,12 @@ class EditCaptionModal(discord.ui.Modal, title="Edit Social Post Caption"):
         self.edition_id = edition_id
         self.platform = platform
         self.source_message = source_message
-        max_chars = LINKEDIN_MAX_CHARS if platform == "linkedin" else YOUTUBE_MAX_CHARS
+        if platform == "linkedin":
+            max_chars = LINKEDIN_MAX_CHARS
+        elif platform == "bluesky":
+            max_chars = BLUESKY_THREAD_MAX_CHARS
+        else:
+            max_chars = YOUTUBE_MAX_CHARS
         self.caption_input.label = f"Post Caption (max {max_chars} chars)"
         self.caption_input.max_length = max_chars
         self.caption_input.default = current_caption[:max_chars]
@@ -492,7 +518,7 @@ class EditCaptionModal(discord.ui.Modal, title="Edit Social Post Caption"):
 class MarkPostedModal(discord.ui.Modal, title="Mark Video as Manually Posted"):
     post_url_input = discord.ui.TextInput(
         label="Live Post URL (optional)",
-        placeholder="https://youtube.com/shorts/... or https://www.linkedin.com/feed/update/...",
+        placeholder="https://bsky.app/profile/... or https://youtube.com/shorts/...",
         max_length=300,
         required=False,
     )
@@ -576,6 +602,9 @@ async def _handle_approve(interaction: discord.Interaction, edition: WeeklyVideo
         return
 
     try:
+        export = await _load_export_optional(edition)
+        extra_notes: list[str] = []
+
         if platform == "linkedin":
             title = f"Open Neuromorphic Weekly Top Papers ({edition.edition_id})"
             asset_id, _, post_url = await asyncio.wait_for(
@@ -597,6 +626,22 @@ async def _handle_approve(interaction: discord.Interaction, edition: WeeklyVideo
                 ),
                 timeout=API_PUBLISH_TIMEOUT_SECONDS,
             )
+        elif platform == "bluesky":
+            posts = parse_bluesky_thread(pstate.caption_text or "")
+            if not posts:
+                posts = [f"Open Neuromorphic Weekly Top Papers ({edition.edition_id})"]
+            alt_text = _build_video_alt_text(edition, export)
+            asset_id, post_url, posted_count = await asyncio.wait_for(
+                publish_bluesky_video_thread(
+                    mp4_path=Path(pstate.rendered_mp4_path),
+                    posts=posts,
+                    alt_text=alt_text,
+                    aspect_width=FORMATS["bluesky"].WIDTH,
+                    aspect_height=FORMATS["bluesky"].HEIGHT,
+                ),
+                timeout=API_PUBLISH_TIMEOUT_SECONDS,
+            )
+            extra_notes.append(f"🧵 Published Bluesky thread ({posted_count}/{len(posts)} post(s)).")
         else:
             raise ValueError(f"Automated API publishing is not implemented for `{platform}`.")
 
@@ -608,9 +653,6 @@ async def _handle_approve(interaction: discord.Interaction, edition: WeeklyVideo
         pstate.error_message = None
         edition.overall_status = compute_overall_status(edition.platforms)
         await social_editions_store.put_async(edition.edition_id, edition)
-
-        export = await _load_export_optional(edition)
-        extra_notes: list[str] = []
 
         if platform == "youtube":
             thumb_path = await asyncio.to_thread(_resolve_slide1_thumbnail, pstate, platform)

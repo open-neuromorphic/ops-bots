@@ -74,6 +74,9 @@ class Settings(BaseSettings):
     DOCUMENT_ID: str | None = None
     LINKEDIN_ACCESS_TOKEN: str | None = None
     LINKEDIN_AUTHOR_URN: str | None = get_conf("social_publishing.linkedin_author_urn", None)
+    BLUESKY_HANDLE: str | None = None
+    BLUESKY_APP_PASSWORD: str | None = None
+    BLUESKY_SERVICE_URL: str = "https://bsky.social"
 
 
 settings = Settings()
@@ -211,11 +214,14 @@ _raw_social_channel: int | str = get_conf(
 )
 SOCIAL_MEDIA_CHANNEL: int | str = _resolve_channel_ref(_raw_social_channel)
 SOCIAL_VIDEO_PLATFORMS: list[str] = list(
-    get_conf("social_publishing.platforms", ["linkedin", "youtube"])
+    get_conf("social_publishing.platforms", ["linkedin", "youtube", "bluesky"])
 )
 LINKEDIN_ACCESS_TOKEN: str | None = settings.LINKEDIN_ACCESS_TOKEN
 LINKEDIN_AUTHOR_URN: str | None = settings.LINKEDIN_AUTHOR_URN
 LINKEDIN_API_VERSION: str = str(get_conf("social_publishing.linkedin_api_version", "202611"))
+BLUESKY_HANDLE: str | None = settings.BLUESKY_HANDLE
+BLUESKY_APP_PASSWORD: str | None = settings.BLUESKY_APP_PASSWORD
+BLUESKY_SERVICE_URL: str = (settings.BLUESKY_SERVICE_URL or "https://bsky.social").rstrip("/")
 DISCORD_INVITE_URL: str = str(
     get_conf("social_publishing.discord_invite_url", "https://discord.gg/Xr5jzTQSpC")
 )

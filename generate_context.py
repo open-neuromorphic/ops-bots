@@ -138,6 +138,7 @@ def find_relevant_files(
     scope_dir: str | None = None,
     bot_name: str | None = None,
     changed_files: set[str] | None = None,
+    exclude_tests: bool = False,
 ) -> list[Path]:
     if scope_dir:
         scan_root = PROJECT_ROOT / scope_dir
@@ -157,6 +158,8 @@ def find_relevant_files(
     for file_path in all_repo_files:
         rel_path = file_path.relative_to(PROJECT_ROOT).as_posix()
         if scope_prefix and rel_path != scope_prefix and not rel_path.startswith(scope_prefix + "/"):
+            continue
+        if exclude_tests and (rel_path == "tests" or rel_path.startswith("tests/")):
             continue
         if not should_include(file_path.name):
             continue
@@ -226,6 +229,7 @@ def build_ai_directive(
     bot_name: str | None = None,
     scope_dir: str | None = None,
     since: str | None = None,
+    exclude_tests: bool = False,
 ) -> str:
     scope_parts = []
     if bot_name:
@@ -234,6 +238,8 @@ def build_ai_directive(
         scope_parts.append(f"dir=`{scope_dir}`")
     if since:
         scope_parts.append(f"since=`{since}`")
+    if exclude_tests:
+        scope_parts.append("no-tests")
     scope_desc = ", ".join(scope_parts) if scope_parts else "full repository"
 
     return f"""# SYSTEM PROMPT & CONTEXT — ONM OPS BOTS
@@ -319,6 +325,7 @@ def create_context_file(
     since: str | None = None,
     with_git_history: bool = False,
     out_path: str | None = None,
+    exclude_tests: bool = False,
 ) -> None:
     log(f"Project Root: {PROJECT_ROOT}")
 
@@ -340,10 +347,14 @@ def create_context_file(
 
     all_repo_files = walk_repo_files(PROJECT_ROOT, target_output_file)
     changed_files = get_changed_files_since(since) if since else None
-    files_to_process = find_relevant_files(all_repo_files, scope_dir, bot_name, changed_files)
+    files_to_process = find_relevant_files(
+        all_repo_files, scope_dir, bot_name, changed_files, exclude_tests=exclude_tests
+    )
 
     sections = [
-        build_ai_directive(bot_name=bot_name, scope_dir=scope_dir, since=since),
+        build_ai_directive(
+            bot_name=bot_name, scope_dir=scope_dir, since=since, exclude_tests=exclude_tests
+        ),
         build_directory_map(all_repo_files),
     ]
     if with_git_history:
@@ -413,6 +424,7 @@ def main() -> None:
     )
     parser.add_argument("--since", type=str, default=None, help="Only bundle files changed since a git ref or 'yesterday'.")
     parser.add_argument("--with-git-history", action="store_true", help="Include the last 10 git commits in the bundle.")
+    parser.add_argument("--no-tests", action="store_true", help="Exclude the tests/ directory from bundled source files.")
     parser.add_argument("--out", type=str, default=None, help="Optional custom output file path.")
     args = parser.parse_args()
 
@@ -422,6 +434,7 @@ def main() -> None:
         since=args.since,
         with_git_history=args.with_git_history,
         out_path=args.out,
+        exclude_tests=args.no_tests,
     )
 
 
