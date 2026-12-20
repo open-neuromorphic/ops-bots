@@ -25,7 +25,7 @@ from pipeline.video.caption import (
     build_youtube_post,
 )
 from pipeline.video.formats import FORMATS, get_format
-from pipeline.video.slides_common import load_theme
+from pipeline.video.slides_common import load_theme, short_abstract
 
 
 def _make_item(
@@ -37,6 +37,7 @@ def _make_item(
     license_display: str = "CC BY",
     onr_tier: str = "Gold",
     authors: list[str] | None = None,
+    abstract: str | None = None,
 ) -> WeeklyTopPaperItem:
     auth_list = authors or ["Alice Smith", "Bob Jones"]
     return WeeklyTopPaperItem(
@@ -45,7 +46,7 @@ def _make_item(
         title=f"Spiking Architecture {arxiv_id}",
         authors=auth_list,
         authors_display=", ".join(auth_list),
-        abstract="We evaluate an event-driven neuromorphic pipeline for low-latency robotics.",
+        abstract=abstract or "We evaluate an event-driven neuromorphic pipeline for low-latency robotics.",
         url=f"https://arxiv.org/abs/{arxiv_id}",
         published_date="2026-12-03T00:00:00Z",
         license=license_uri,
@@ -109,9 +110,19 @@ def test_youtube_format_dimensions_safe_zones_and_slides():
     assert "youtube" in FORMATS
     tpl = get_format("youtube")
     assert (tpl.WIDTH, tpl.HEIGHT) == (1080, 1920)
-    assert tpl.SAFE_TOP >= 140
-    assert tpl.SAFE_BOTTOM >= 360
-    assert tpl.SAFE_RIGHT >= 120
+    assert tpl.SAFE_TOP >= 120
+    assert tpl.SAFE_BOTTOM >= 240
+    assert tpl.SAFE_LEFT == tpl.SAFE_RIGHT
+    assert tpl.SAFE_RIGHT + tpl.RIGHT_RAIL_PAD >= 130
+    assert tpl.CTA_SIDE_MARGIN >= 96
+    assert renderer.compute_total_duration([6.5] + [8.0] * 5 + [6.5], xfade_s=0.50) == pytest.approx(50.0)
+
+    multi_sentence = (
+        "Neuromorphic computing algorithms exploit temporal sparsity to reduce energy and latency. "
+        "We present a cycle-accurate streaming compiler targeting FPGA accelerators across diverse spiking workloads. "
+        "Benchmarks demonstrate up to 4.2x throughput gains with minimal LUT overhead."
+    )
+    assert "streaming compiler" in short_abstract(multi_sentence, 400)
 
     theme = load_theme()
     many_authors = ["Author One", "Author Two", "Author Three", "Author Four", "Author Five", "Author Six"]
@@ -122,28 +133,44 @@ def test_youtube_format_dimensions_safe_zones_and_slides():
         "window": {"start_utc": "2026-12-01T21:30:00+00:00", "end_utc": "2026-12-08T21:30:00+00:00"},
         "limit": 5,
         "items": [
-            _make_item("2612.00010", 1, flames=5, msgs=2, authors=many_authors).model_dump(),
+            _make_item("2612.00010", 1, flames=5, msgs=2, authors=many_authors, abstract=multi_sentence).model_dump(),
             _make_item(
                 "2612.00099", 2, flames=4, msgs=0,
                 license_uri="http://creativecommons.org/licenses/by-nc-nd/4.0/",
                 license_display="CC BY-NC-ND", onr_tier="Silver",
             ).model_dump(),
-            _make_item("2612.00012", 3, flames=1, msgs=0).model_dump(),
+            _make_item("2612.00012", 3, flames=4, msgs=1).model_dump(),
+            _make_item("2612.00013", 4, flames=3, msgs=0).model_dump(),
+            _make_item("2612.00014", 5, flames=2, msgs=0).model_dump(),
+            _make_item("2612.00015", 6, flames=1, msgs=0).model_dump(),
         ],
     }
 
     slides = tpl.build_slides(payload, theme, discord_url="https://discord.gg/Xr5jzTQSpC")
-    assert [name for name, _, _ in slides] == ["00_intro", "01_paper", "02_paper", "99_cta"]
+    assert [name for name, _, _ in slides] == [
+        "00_intro", "01_paper", "02_paper", "03_paper", "04_paper", "05_paper", "99_cta"
+    ]
     assert "width:1080px;height:1920px" in slides[0][1]
+    assert "font-size:82px" in slides[0][1]
     assert f"top:{tpl.SAFE_TOP}px;left:{tpl.SAFE_LEFT}px;right:{tpl.SAFE_RIGHT}px" in slides[0][1]
-    assert "Weekly Top 2" in slides[0][1]
+    assert f"padding:12px {tpl.RIGHT_RAIL_PAD}px 12px 20px" in slides[0][1]
+    assert "Weekly Top 5" in slides[0][1]
     assert "2612.00099" not in slides[0][1]
     for author in many_authors:
         assert author in slides[0][1]
         assert author in slides[1][1]
-    assert "#2<small>/ 2</small>" in slides[2][1]
-    assert "Link in description" in slides[3][1]
-    assert "#research" in slides[3][1]
+    assert "cycle-accurate streaming compiler" in slides[1][1]
+    assert "abstract-card" in slides[1][1]
+    assert "foot-row" in slides[1][1]
+    assert "Support open-source neuromorphic research" in slides[1][1]
+    assert "Join our Discord community" in slides[2][1]
+    assert "open-science" in slides[3][1]
+    assert "Help pick next week" in slides[4][1]
+    assert "Like, Subscribe &amp; join us on Discord" in slides[5][1]
+    assert "#2<small>/ 5</small>" in slides[2][1]
+    assert f"left:{tpl.CTA_SIDE_MARGIN}px;right:{tpl.CTA_SIDE_MARGIN}px" in slides[6][1]
+    assert "Link in description" in slides[6][1]
+    assert "Like &amp; Subscribe to support" in slides[6][1]
 
     empty_slides = tpl.build_slides({**payload, "items": []}, theme, discord_url="https://discord.gg/Xr5jzTQSpC")
     assert [name for name, _, _ in empty_slides] == ["00_intro", "99_cta"]
@@ -224,7 +251,7 @@ def test_render_slides_async_uses_youtube_9x16_viewport(tmp_path):
 
     assert seen_viewports == [{"width": 1080, "height": 1920}]
     assert [p.name for p, _ in rendered] == ["00_intro.png", "01_paper.png", "02_paper.png", "99_cta.png"]
-    assert [dur for _, dur in rendered] == [4.5, 5.8, 5.8, 4.5]
+    assert [dur for _, dur in rendered] == [6.5, 8.0, 8.0, 6.5]
 
 
 def test_multiplatform_tuesday_queue_renders_separate_threads_and_tracks_partial_publish(tmp_path, monkeypatch):

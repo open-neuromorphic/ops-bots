@@ -1,4 +1,4 @@
-"""YouTube Shorts 9:16 (1080x1920) dark-mode Neuromorphic Landscape slide templates (~35s)."""
+"""YouTube Shorts 9:16 (1080x1920) dark-mode Neuromorphic Landscape slide templates (~50s)."""
 from __future__ import annotations
 
 import html
@@ -25,16 +25,18 @@ WIDTH = 1080
 HEIGHT = 1920
 
 # Safe margins for YouTube Shorts player chrome:
-# top clears header/search; bottom clears handle/title/audio ticker; right clears Like/Comment/Share rail.
-SAFE_TOP = 148
-SAFE_BOTTOM = 380
+# top clears header/search; bottom clears handle/title/audio bar; lower-right padding clears Like/Share rail.
+SAFE_TOP = 128
+SAFE_BOTTOM = 260
 SAFE_LEFT = 48
-SAFE_RIGHT = 132
+SAFE_RIGHT = 48
+RIGHT_RAIL_PAD = 88
+CTA_SIDE_MARGIN = 96
 SAFE_HEIGHT = HEIGHT - SAFE_TOP - SAFE_BOTTOM
 
 # Total stitched duration with XFADE_S = 0.50 across 7 slides:
-# 4.5 + 5*5.8 + 4.5 - 6*0.50 = 35.0s
-DUR = {"intro": 4.5, "entry": 5.8, "cta": 4.5}
+# 6.5 + 5*8.0 + 6.5 - 6*0.50 = 50.0s
+DUR = {"intro": 6.5, "entry": 8.0, "cta": 6.5}
 
 BG_BASE = "#0e1621"
 INK = "#f4f7fb"
@@ -60,21 +62,21 @@ _RANK_ACCENTS = {
 _BG_GEOMETRY_SVG = (
     '<svg class="bg-net" viewBox="0 0 1080 1920" preserveAspectRatio="none" aria-hidden="true">'
     '<g fill="none" stroke-width="1.4">'
-    '<polygon points="88,1420 138,1391 188,1420 188,1478 138,1507 88,1478" stroke="rgba(100,181,182,0.08)"/>'
-    '<polygon points="188,1420 238,1391 288,1420 288,1478 238,1507 188,1478" stroke="rgba(99,150,196,0.06)"/>'
-    '<polygon points="138,1333 188,1304 238,1333 238,1391 188,1420 138,1391" stroke="rgba(100,181,182,0.06)"/>'
+    '<polygon points="88,1500 138,1471 188,1500 188,1558 138,1587 88,1558" stroke="rgba(100,181,182,0.08)"/>'
+    '<polygon points="188,1500 238,1471 288,1500 288,1558 238,1587 188,1558" stroke="rgba(99,150,196,0.06)"/>'
+    '<polygon points="138,1413 188,1384 238,1413 238,1471 188,1500 138,1413" stroke="rgba(100,181,182,0.06)"/>'
     '<polygon points="885,126 935,97 985,126 985,184 935,213 885,184" stroke="rgba(100,181,182,0.08)"/>'
     '<polygon points="935,213 985,184 1035,213 1035,271 985,300 935,271" stroke="rgba(224,183,88,0.06)"/>'
     '<line x1="935" y1="184" x2="1040" y2="320" stroke="rgba(100,181,182,0.07)"/>'
-    '<line x1="138" y1="1391" x2="40" y2="1250" stroke="rgba(99,150,196,0.07)"/>'
+    '<line x1="138" y1="1471" x2="40" y2="1330" stroke="rgba(99,150,196,0.07)"/>'
     '</g>'
     '<g opacity="0.11">'
     '<circle cx="998" cy="152" r="24" fill="#df7847"/>'
     '<polygon points="914,226 942,210 970,226 970,258 942,274 914,258" fill="#64b5b6"/>'
     '<polygon points="1012,272 1044,326 980,326" fill="#e0b758"/>'
-    '<rect x="74" y="1384" width="32" height="32" rx="4" fill="#b07eb2"/>'
-    '<circle cx="154" cy="1458" r="18" fill="#84a878"/>'
-    '<circle cx="82" cy="1470" r="10" fill="#64b5b6"/>'
+    '<rect x="74" y="1464" width="32" height="32" rx="4" fill="#b07eb2"/>'
+    '<circle cx="154" cy="1538" r="18" fill="#84a878"/>'
+    '<circle cx="82" cy="1550" r="10" fill="#64b5b6"/>'
     '</g>'
     '</svg>'
 )
@@ -89,13 +91,52 @@ def slide_duration_for(stem: str) -> float:
 
 
 def _format_intro_authors_html(it: dict) -> str:
-    text = fit_authors(it, max_chars=155, max_names=8)
+    text = fit_authors(it, max_chars=115, max_names=6)
     if not text:
         return ""
     if " + " in text and text.endswith(" more"):
         lead, tail = text.rsplit(" + ", 1)
         return f'{html.escape(lead)}<span class="more"> · +{html.escape(tail)}</span>'
     return html.escape(text)
+
+
+def _entry_cta_variant(rank: int, total: int, feed_chan: str, disc_chan: str) -> tuple[str, str, str, str]:
+    """Returns (icon_svg, icon_tone_class, headline, subline) split cleanly across slides."""
+    variants = [
+        (
+            FLAME,
+            "warm",
+            "Support open-source neuromorphic research",
+            "Like & Subscribe to back open-access science",
+        ),
+        (
+            BUBBLE,
+            "teal",
+            "Join our Discord community",
+            f"Vote {FLAME} in #{feed_chan} · link in description",
+        ),
+        (
+            PEOPLE,
+            "cobalt",
+            "Grow open-science & open-hardware reach",
+            "Hit Like & Subscribe to back community-led SNNs",
+        ),
+        (
+            BUBBLE,
+            "teal",
+            "Help pick next week’s Top 5",
+            f"Join Discord · vote or discuss in #{disc_chan}",
+        ),
+        (
+            FLAME,
+            "warm",
+            "Like, Subscribe & join us on Discord",
+            "Every reaction supports open-science neuromorphics",
+        ),
+    ]
+    if total <= 1:
+        return variants[4]
+    return variants[(max(1, rank) - 1) % len(variants)]
 
 
 def slide_page(inner: str, t: dict, extra_css: str = "", safe_class: str = "") -> str:
@@ -132,7 +173,7 @@ body{{width:{WIDTH}px;height:{HEIGHT}px;font-family:Inter,sans-serif;color:{BODY
 
 
 def intro_slide(data: dict, items: list, t: dict) -> str:
-    """9:16 vertical Top-5 overview tailored for YouTube Shorts safe zones."""
+    """9:16 Top-5 overview with spacious thumbnail-readable masthead and large mobile typography."""
     feed_chan, _, _ = channel_copy(data)
     logo = asset_uri("ONM-logo.png")
     eyebrow_label = f"Open Neuromorphic · Weekly Top {len(items) if items else TOP_N}"
@@ -143,7 +184,7 @@ def intro_slide(data: dict, items: list, t: dict) -> str:
         rank = int(it["rank"])
         accent = _RANK_ACCENTS.get(rank, TEAL)
         title = clean(it.get("title")) or "Untitled paper"
-        size = 33 if len(title) <= 58 else (31 if len(title) <= 90 else 28)
+        size = 42 if len(title) <= 52 else (39 if len(title) <= 82 else 36)
         authors_inner = _format_intro_authors_html(it)
         flames = int(it.get("flame_count") or 0)
         vote_cls = "votes"
@@ -179,33 +220,33 @@ def intro_slide(data: dict, items: list, t: dict) -> str:
     meta_html = f'<div class="dateline">{" · ".join(meta_parts)}</div>' if meta_parts else ""
 
     css = f"""
-.mast{{flex:none;margin-bottom:26px}}
-.topbar{{display:flex;flex-direction:column;align-items:flex-start;gap:10px;margin-bottom:14px}}
-.eyebrow{{display:flex;align-items:center;gap:10px;font-size:19px;font-weight:700;letter-spacing:.10em;text-transform:uppercase;color:{TEAL}}}
-.eyebrow img{{width:28px;height:28px;filter:brightness(1.18) drop-shadow(0 2px 10px rgba(100,181,182,.32))}}
-.dateline{{display:flex;align-items:center;gap:6px;font-size:20px;font-weight:600;letter-spacing:.03em;color:{MUTED_META};white-space:nowrap}}
-.dateline .ico{{width:20px;height:20px;flex:none}}
-.h{{font-family:'Roboto Slab',serif;font-weight:700;font-size:50px;line-height:1.08;letter-spacing:-.02em;color:{INK}}}
+.mast{{flex:none;padding:22px 0 42px}}
+.topbar{{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;margin-bottom:22px}}
+.eyebrow{{display:flex;align-items:center;gap:10px;font-size:23px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:{TEAL}}}
+.eyebrow img{{width:32px;height:32px;filter:brightness(1.18) drop-shadow(0 2px 10px rgba(100,181,182,.32))}}
+.dateline{{display:flex;align-items:center;gap:6px;font-size:23px;font-weight:600;letter-spacing:.02em;color:{MUTED_META};white-space:nowrap}}
+.dateline .ico{{width:23px;height:23px;flex:none}}
+.h{{font-family:'Roboto Slab',serif;font-weight:700;font-size:82px;line-height:1.06;letter-spacing:-.022em;color:{INK}}}
 .h em{{font-style:normal;background:linear-gradient(120deg,{TEAL} 0%,{GOLD} 100%);-webkit-background-clip:text;color:transparent}}
-.list{{flex:1;display:flex;flex-direction:column;gap:18px;min-height:0}}
+.list{{flex:1;display:flex;flex-direction:column;gap:16px;min-height:0}}
 .list.compact{{justify-content:flex-start;gap:24px;padding-top:12px}}
 .list.empty-wrap{{justify-content:center}}
-.row{{position:relative;flex:1;display:flex;align-items:center;gap:16px;padding:12px 16px 12px 18px;border-radius:16px;background:linear-gradient(90deg,rgba(255,255,255,.040) 0%,rgba(255,255,255,.014) 100%)}}
-.list.compact .row{{flex:0 0 auto;padding:24px 18px 24px 22px}}
+.row{{position:relative;flex:1;display:flex;align-items:center;gap:18px;padding:12px {RIGHT_RAIL_PAD}px 12px 20px;border-radius:18px;background:linear-gradient(90deg,rgba(255,255,255,.042) 0%,rgba(255,255,255,.014) 100%)}}
+.list.compact .row{{flex:0 0 auto;padding:24px {RIGHT_RAIL_PAD}px 24px 22px}}
 .row.r1{{background:linear-gradient(90deg,{hex_rgba(TEAL,0.145)} 0%,{hex_rgba(COBALT,0.065)} 62%,rgba(255,255,255,.018) 100%)}}
 .row::before{{content:"";position:absolute;left:0;top:16px;bottom:16px;width:4px;border-radius:2px;background:var(--accent)}}
-.idx{{flex:0 0 64px;width:64px;display:flex;flex-direction:column;align-items:center;justify-content:center}}
-.num{{font-family:'Roboto Slab',serif;font-weight:700;font-size:40px;line-height:.94;letter-spacing:-.03em;font-variant-numeric:tabular-nums;color:var(--accent)}}
-.votes{{margin-top:8px;height:30px;min-width:58px;padding:0 8px;border-radius:999px;display:inline-flex;align-items:center;justify-content:center;gap:4px;font-size:18px;font-weight:700;font-variant-numeric:tabular-nums;color:#ffd0a6;background:rgba(223,120,71,.20)}}
+.idx{{flex:0 0 76px;width:76px;display:flex;flex-direction:column;align-items:center;justify-content:center}}
+.num{{font-family:'Roboto Slab',serif;font-weight:700;font-size:54px;line-height:.94;letter-spacing:-.03em;font-variant-numeric:tabular-nums;color:var(--accent)}}
+.votes{{margin-top:9px;height:38px;min-width:70px;padding:0 11px;border-radius:999px;display:inline-flex;align-items:center;justify-content:center;gap:5px;font-size:23px;font-weight:700;font-variant-numeric:tabular-nums;color:#ffd0a6;background:rgba(223,120,71,.20)}}
 .votes.zero{{color:{MUTED_META};background:rgba(255,255,255,.06)}}
-.votes.digits-3{{font-size:15px;padding:0 6px;gap:2px}}
-.votes .ico{{width:16px;height:16px;flex:none}}
-.votes.digits-3 .ico{{width:14px;height:14px}}
+.votes.digits-3{{font-size:19px;padding:0 6px;gap:2px}}
+.votes .ico{{width:19px;height:19px;flex:none}}
+.votes.digits-3 .ico{{width:16px;height:16px}}
 .rb{{flex:1;min-width:0}}
-.rt{{font-family:Inter,sans-serif;font-weight:700;line-height:1.16;letter-spacing:-.018em;color:{INK};display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}}
-.ra{{font-family:Inter,sans-serif;font-size:27px;font-weight:500;line-height:1.24;letter-spacing:-.004em;color:{AUTHOR_INK};margin-top:8px;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}}
-.ra .more{{font-size:24px;font-weight:500;color:{MUTED_META}}}
-.empty{{text-align:center;font-family:'Roboto Slab',serif;font-size:38px;line-height:1.35;color:{INK}}}"""
+.rt{{font-family:Inter,sans-serif;font-weight:700;line-height:1.14;letter-spacing:-.018em;color:{INK};display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}}
+.ra{{font-family:Inter,sans-serif;font-size:33px;font-weight:500;line-height:1.22;letter-spacing:-.004em;color:{AUTHOR_INK};margin-top:8px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}}
+.ra .more{{font-size:28px;font-weight:500;color:{MUTED_META}}}
+.empty{{text-align:center;font-family:'Roboto Slab',serif;font-size:42px;line-height:1.35;color:{INK}}}"""
 
     inner = (
         f'<div class="mast">'
@@ -218,14 +259,14 @@ def intro_slide(data: dict, items: list, t: dict) -> str:
 
 
 def entry_slide(it: dict, total: int, data: dict, t: dict) -> str:
-    """9:16 vertical paper spotlight inside YouTube Shorts safe margins."""
+    """9:16 editorial paper spotlight with large mobile typography and unified footer+pager."""
     title = clean(it.get("title")) or "Untitled paper"
-    tsize = 56 if len(title) <= 56 else (50 if len(title) <= 86 else 44)
-    authors = fit_authors(it, max_chars=220, max_names=12)
+    tsize = 72 if len(title) <= 52 else (64 if len(title) <= 84 else 56)
+    authors = fit_authors(it, max_chars=180, max_names=10)
     lic = it.get("license_display") or ""
     status = (it.get("status") or "").lower()
     arxiv_id = clean(it.get("arxiv_id") or "")
-    _, disc_chan, _ = channel_copy(data)
+    feed_chan, disc_chan, _ = channel_copy(data)
 
     chips = []
     if lic:
@@ -248,9 +289,13 @@ def entry_slide(it: dict, total: int, data: dict, t: dict) -> str:
 
     dots = "".join(f'<i class="{"on" if i == it["rank"] else ""}"></i>' for i in range(1, total + 1))
 
-    abstract = short_abstract(it.get("abstract", ""), 280)
+    abstract = short_abstract(it.get("abstract", ""), 400)
     authors_html = f'<div class="authors">{html.escape(authors)}</div>' if authors else ""
-    abstract_html = f'<div class="abstract">{html.escape(abstract)}</div>' if abstract else ""
+    abstract_html = f'<div class="abstract-card"><div class="abstract">{html.escape(abstract)}</div></div>' if abstract else ""
+
+    cta_icon, cta_tone, cta_head, cta_sub = _entry_cta_variant(
+        int(it["rank"]), total, html.escape(feed_chan), html.escape(disc_chan)
+    )
 
     foot_parts = ["Open Neuromorphic"]
     win_str = fmt_window(data)
@@ -260,39 +305,58 @@ def entry_slide(it: dict, total: int, data: dict, t: dict) -> str:
         foot_parts.append(f"arXiv:{arxiv_id}")
     foot_meta = " · ".join(foot_parts)
 
-    css = f""".main{{flex:1;display:flex;flex-direction:column;justify-content:flex-start;padding:118px 0 0}}
-.head{{display:flex;align-items:center;justify-content:space-between;gap:14px;min-height:124px;flex-wrap:wrap}}
-.rank{{font-family:'Roboto Slab',serif;font-weight:700;font-size:126px;line-height:1;letter-spacing:-.02em;background:linear-gradient(135deg,{TEAL} 0%,{COBALT} 60%,{GOLD} 100%);-webkit-background-clip:text;color:transparent}}
-.rank small{{font-size:40px;font-weight:500;margin-left:6px;color:{MUTED_META};-webkit-text-fill-color:{MUTED_META}}}
+    css = f""".main{{flex:1;display:flex;flex-direction:column;justify-content:flex-start;padding:18px 0 0}}
+.head{{display:flex;align-items:center;justify-content:space-between;gap:14px;min-height:136px;flex-wrap:wrap}}
+.rank{{font-family:'Roboto Slab',serif;font-weight:700;font-size:154px;line-height:1;letter-spacing:-.02em;background:linear-gradient(135deg,{TEAL} 0%,{COBALT} 60%,{GOLD} 100%);-webkit-background-clip:text;color:transparent}}
+.rank small{{font-size:48px;font-weight:500;margin-left:6px;color:{MUTED_META};-webkit-text-fill-color:{MUTED_META}}}
 .chips{{display:flex;gap:10px;flex-wrap:wrap;justify-content:flex-end}}
-.chip{{display:inline-flex;align-items:center;gap:7px;font-size:25px;font-weight:600;letter-spacing:.04em;color:#a5e3e3;border:1.5px solid rgba(100,181,182,.42);border-radius:999px;padding:7px 18px;background:rgba(100,181,182,.11)}}
-.chip .ico{{width:22px;height:22px;flex:none}}
+.chip{{display:inline-flex;align-items:center;gap:8px;font-size:30px;font-weight:600;letter-spacing:.04em;color:#a5e3e3;border:1.5px solid rgba(100,181,182,.42);border-radius:999px;padding:9px 24px;background:rgba(100,181,182,.11)}}
+.chip .ico{{width:26px;height:26px;flex:none}}
 .chip-live{{color:#fbd38d;border-color:rgba(224,183,88,.45);background:rgba(224,183,88,.11)}}
-.title{{font-family:'Roboto Slab',serif;font-weight:700;font-size:{tsize}px;line-height:1.15;letter-spacing:-.015em;color:{INK};margin:28px 0 20px;display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}}
-.authors{{font-size:35px;line-height:1.26;letter-spacing:-.004em;color:{AUTHOR_INK};font-weight:600;display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}}
-.abstract{{position:relative;font-size:32px;font-weight:400;line-height:1.43;color:{BODY_SLATE};margin-top:30px;padding-left:24px;display:-webkit-box;-webkit-line-clamp:6;-webkit-box-orient:vertical;overflow:hidden}}
-.abstract::before{{content:"";position:absolute;left:0;top:5px;bottom:5px;width:4px;border-radius:2px;background:linear-gradient(180deg,{TEAL} 0%,{CORAL} 55%,{GOLD} 100%)}}
-.stats{{display:flex;gap:28px;margin-top:36px;font-size:36px;font-weight:700;font-variant-numeric:tabular-nums;color:{INK};flex-wrap:wrap}}
-.stat{{display:flex;align-items:center;gap:10px}}.stat .ico{{width:32px;height:32px}}.stat.muted{{color:{MUTED_META};font-weight:600}}
-.dots{{display:flex;gap:14px;justify-content:center;margin-top:16px}}
-.dots i{{width:14px;height:14px;border-radius:50%;background:rgba(255,255,255,.18)}}.dots i.on{{background:{TEAL};width:40px;border-radius:7px}}
-.foot-meta{{margin-top:10px;text-align:center;font-size:22px;font-weight:500;color:{MUTED_META}}}"""
+.title{{font-family:'Roboto Slab',serif;font-weight:700;font-size:{tsize}px;line-height:1.14;letter-spacing:-.015em;color:{INK};margin:18px 0 16px;display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}}
+.authors{{font-size:43px;line-height:1.24;letter-spacing:-.004em;color:{AUTHOR_INK};font-weight:600;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}}
+.lower{{margin-top:24px;padding-right:{RIGHT_RAIL_PAD}px}}
+.abstract-card{{position:relative;padding:24px 28px 24px 32px;border-radius:18px;background:rgba(255,255,255,.030);border:1px solid rgba(148,179,206,.11)}}
+.abstract-card::before{{content:"";position:absolute;left:0;top:18px;bottom:18px;width:4px;border-radius:2px;background:linear-gradient(180deg,{TEAL} 0%,{CORAL} 55%,{GOLD} 100%)}}
+.abstract{{font-size:43px;font-weight:400;line-height:1.38;color:{BODY_SLATE};display:-webkit-box;-webkit-line-clamp:7;-webkit-box-orient:vertical;overflow:hidden}}
+.stats{{display:flex;gap:14px;margin-top:22px;font-size:38px;font-weight:700;font-variant-numeric:tabular-nums;color:{INK};flex-wrap:wrap}}
+.stat{{display:inline-flex;align-items:center;gap:10px;padding:13px 26px;border-radius:999px;background:rgba(255,255,255,.045);border:1px solid rgba(148,179,206,.14)}}
+.stat .ico{{width:34px;height:34px;flex:none}}.stat.muted{{color:{AUTHOR_INK};font-weight:600}}
+.foot-block{{margin-top:auto;padding-top:18px;padding-right:{RIGHT_RAIL_PAD}px}}
+.slide-cta{{display:flex;align-items:center;gap:20px;padding:20px 26px;margin-bottom:20px;border-radius:18px;background:linear-gradient(90deg,rgba(100,181,182,.09) 0%,rgba(99,150,196,.045) 60%,rgba(255,255,255,.020) 100%);border:1px solid rgba(148,179,206,.16)}}
+.c-ico{{flex:0 0 64px;width:64px;height:64px;border-radius:50%;display:flex;align-items:center;justify-content:center}}
+.c-ico.warm{{background:rgba(223,120,71,.18);border:1.5px solid rgba(223,120,71,.36)}}
+.c-ico.teal{{background:rgba(100,181,182,.16);border:1.5px solid rgba(100,181,182,.36);color:{TEAL}}}
+.c-ico.cobalt{{background:rgba(99,150,196,.18);border:1.5px solid rgba(99,150,196,.38);color:{COBALT}}}
+.c-ico .ico{{width:34px;height:34px}}
+.c-txt{{flex:1;min-width:0}}
+.c-head{{font-family:Inter,sans-serif;font-weight:700;font-size:36px;line-height:1.18;letter-spacing:-.012em;color:{INK}}}
+.c-sub{{font-size:32px;font-weight:500;line-height:1.28;color:{AUTHOR_INK};margin-top:6px}}
+.c-sub .ico{{width:28px;height:28px;vertical-align:-5px;display:inline-block;margin:0 2px}}
+.foot-row{{display:flex;align-items:center;justify-content:space-between;gap:16px}}
+.foot-meta{{font-size:27px;font-weight:500;color:{MUTED_META};white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}
+.dots{{display:flex;gap:10px;align-items:center;flex:none}}
+.dots i{{width:13px;height:13px;border-radius:50%;background:rgba(255,255,255,.18)}}.dots i.on{{background:{TEAL};width:38px;border-radius:7px}}"""
 
     return slide_page(
         f"""<div class="main">
 <div class="head"><div class="rank">#{it['rank']}<small>/ {total}</small></div><div class="chips">{''.join(chips)}</div></div>
 <div class="title">{html.escape(title)}</div>
 {authors_html}
-{abstract_html}
+<div class="lower">{abstract_html}
 <div class="stats"><span class="{vote_stat_cls}">{FLAME}{plural(flames, 'vote')}</span>{comment_stat}{part_stat}</div>
-</div><div class="dots">{dots}</div><div class="foot-meta">{html.escape(foot_meta)}</div>""",
+</div></div>
+<div class="foot-block">
+<div class="slide-cta"><div class="c-ico {cta_tone}">{cta_icon}</div><div class="c-txt"><div class="c-head">{html.escape(cta_head)}</div><div class="c-sub">{cta_sub}</div></div></div>
+<div class="foot-row"><div class="foot-meta">{html.escape(foot_meta)}</div><div class="dots">{dots}</div></div>
+</div>""",
         t,
         css,
     )
 
 
 def cta_slide(data: dict, t: dict, discord_url: str) -> str:
-    """Vertically centered 9:16 Discord CTA tailored for YouTube Shorts."""
+    """Symmetrically centered 9:16 Discord + Like/Subscribe CTA inside YouTube Shorts safe zone."""
     feed_chan, disc_chan, window_label = channel_copy(data)
     short = discord_url.replace("https://", "")
     logo = asset_uri("ONM-logo.png")
@@ -307,22 +371,24 @@ def cta_slide(data: dict, t: dict, discord_url: str) -> str:
         step2_desc = f"React {BUBBLE} on any paper to open a {window_label} community discussion."
 
     css = f"""
+.safe.safe-cta{{left:{CTA_SIDE_MARGIN}px;right:{CTA_SIDE_MARGIN}px}}
 .main{{flex:1;display:flex;flex-direction:column;justify-content:center;align-items:center;text-align:center;padding:0}}
-.olog{{width:142px;height:142px;filter:brightness(1.16) drop-shadow(0 8px 26px rgba(100,181,182,.30))}}
-.oname{{font-size:42px;font-weight:700;letter-spacing:-.015em;color:{INK};margin:14px 0 34px}}
-.big{{font-family:'Roboto Slab',serif;font-weight:700;font-size:66px;line-height:1.09;letter-spacing:-.02em;color:{INK};max-width:880px;margin-bottom:44px}}
+.olog{{width:168px;height:168px;filter:brightness(1.16) drop-shadow(0 8px 26px rgba(100,181,182,.30))}}
+.oname{{font-size:54px;font-weight:700;letter-spacing:-.015em;color:{INK};margin:14px 0 32px}}
+.big{{font-family:'Roboto Slab',serif;font-weight:700;font-size:80px;line-height:1.08;letter-spacing:-.02em;color:{INK};max-width:880px;margin-bottom:44px}}
 .big em{{font-style:normal;background:linear-gradient(120deg,{TEAL} 0%,{GOLD} 100%);-webkit-background-clip:text;color:transparent}}
-.steps{{width:100%;display:flex;flex-direction:column;gap:24px;margin-bottom:46px;text-align:left}}
-.step{{display:flex;align-items:center;gap:24px;padding:26px 30px;border-radius:24px;background:rgba(255,255,255,.045);border:1.5px solid rgba(148,179,206,.16);box-shadow:0 14px 32px rgba(0,0,0,.22)}}
-.s-ico{{flex:0 0 84px;width:84px;height:84px;border-radius:50%;display:flex;align-items:center;justify-content:center}}
+.steps{{width:100%;display:flex;flex-direction:column;gap:26px;margin-bottom:46px;text-align:left}}
+.step{{display:flex;align-items:center;gap:24px;padding:30px 34px;border-radius:24px;background:rgba(255,255,255,.045);border:1.5px solid rgba(148,179,206,.16);box-shadow:0 14px 32px rgba(0,0,0,.22)}}
+.s-ico{{flex:0 0 92px;width:92px;height:92px;border-radius:50%;display:flex;align-items:center;justify-content:center}}
 .s-ico.flame{{background:rgba(223,120,71,.18);border:1.5px solid rgba(223,120,71,.36)}}
 .s-ico.chat{{background:rgba(100,181,182,.16);border:1.5px solid rgba(100,181,182,.36);color:{TEAL}}}
-.s-ico .ico{{width:42px;height:42px}}
-.s-title{{font-family:Inter,sans-serif;font-weight:700;font-size:34px;line-height:1.18;letter-spacing:-.015em;color:{INK}}}
-.s-desc{{font-size:28px;font-weight:500;line-height:1.36;color:{AUTHOR_INK};margin-top:8px}}
-.s-desc .ico{{width:27px;height:27px;vertical-align:-5px;display:inline-block;margin:0 2px}}
-.link{{width:100%;font-size:36px;font-weight:700;letter-spacing:-.01em;color:#ffffff;padding:24px 36px;border-radius:999px;background:linear-gradient(120deg,#3d9194 0%,#4f79ab 55%,#7c5c94 100%);box-shadow:0 16px 38px rgba(61,145,148,.30)}}
-.foot{{margin-top:28px;font-size:29px;font-weight:600;letter-spacing:-.005em;color:{TEAL}}}"""
+.s-ico .ico{{width:46px;height:46px}}
+.s-title{{font-family:Inter,sans-serif;font-weight:700;font-size:42px;line-height:1.18;letter-spacing:-.015em;color:{INK}}}
+.s-desc{{font-size:35px;font-weight:500;line-height:1.34;color:{AUTHOR_INK};margin-top:8px}}
+.s-desc .ico{{width:32px;height:32px;vertical-align:-5px;display:inline-block;margin:0 2px}}
+.link{{width:100%;font-size:44px;font-weight:700;letter-spacing:-.01em;color:#ffffff;padding:26px 36px;border-radius:999px;background:linear-gradient(120deg,#3d9194 0%,#4f79ab 55%,#7c5c94 100%);box-shadow:0 16px 38px rgba(61,145,148,.30)}}
+.foot{{margin-top:28px;font-size:34px;font-weight:600;letter-spacing:-.005em;color:{TEAL}}}
+.subfoot{{margin-top:12px;font-size:30px;font-weight:500;color:{AUTHOR_INK}}}"""
 
     inner = f"""<div class="main">
 <img class="olog" src="{logo}"><div class="oname">Open Neuromorphic</div>
@@ -332,8 +398,9 @@ def cta_slide(data: dict, t: dict, discord_url: str) -> str:
   <div class="step"><div class="s-ico chat">{BUBBLE}</div><div><div class="s-title">{html.escape(step2_title)}</div><div class="s-desc">{step2_desc}</div></div></div>
 </div>
 <div class="link">Join on Discord · Link in description</div>
-<div class="foot">{html.escape(short)} · open-neuromorphic.org</div></div>"""
-    return slide_page(inner, t, css)
+<div class="foot">{html.escape(short)} · open-neuromorphic.org</div>
+<div class="subfoot">Like &amp; Subscribe to support open-science neuromorphics</div></div>"""
+    return slide_page(inner, t, css, safe_class="safe-cta")
 
 
 def build_slides(

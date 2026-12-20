@@ -258,4 +258,5 @@ def short_abstract(text: str, limit: int = 210) -> str:
         return text
     cut = text[:limit]
     dot = cut.rfind(". ")
-    return cut[:dot + 1] if dot > 120 else cut.rsplit(" ", 1)[0] + "…"
+    min_sentence_cut = max(120, int(limit * 0.55))
+    return cut[:dot + 1] if dot > min_sentence_cut else cut.rsplit(" ", 1)[0] + "…"
