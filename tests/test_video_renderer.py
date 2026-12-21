@@ -9,7 +9,7 @@ from models.onr import WeeklyTopPaperItem, WeeklyTopPapersExport, WeeklyWindow
 from models.social import PlatformPublishState, VideoRenderResult, WeeklyVideoEdition
 from pipeline.video.caption import LINKEDIN_MAX_CHARS, build_linkedin_post
 from pipeline.video import renderer
-from services.arxiv import is_permissive_open_license
+from services.arxiv import is_permissive_open_license, verify_open_license
 
 
 def _sample_export(items: list[WeeklyTopPaperItem] | None = None) -> WeeklyTopPapersExport:
@@ -91,6 +91,18 @@ def test_is_permissive_open_license_excludes_nc_nd_and_closed():
     assert is_permissive_open_license("http://arxiv.org/licenses/nonexclusive-distrib/1.0/") is False
     assert is_permissive_open_license("unknown") is False
     assert is_permissive_open_license(None, "CC BY-NC") is False
+
+
+def test_verify_open_license_allows_cc_by_sa_cc0_and_drops_nc_nd():
+    assert verify_open_license("http://creativecommons.org/licenses/by/4.0/") is True
+    assert verify_open_license("https://creativecommons.org/licenses/by-sa/4.0/") is True
+    assert verify_open_license("http://creativecommons.org/publicdomain/zero/1.0/") is True
+    assert verify_open_license("http://creativecommons.org/licenses/by-nc/4.0/") is False
+    assert verify_open_license("http://creativecommons.org/licenses/by-nd/4.0/") is False
+    assert verify_open_license("http://creativecommons.org/licenses/by-nc-sa/4.0/") is False
+    assert verify_open_license("http://creativecommons.org/licenses/by-nc-nd/4.0/") is False
+    assert verify_open_license("http://arxiv.org/licenses/nonexclusive-distrib/1.0/") is False
+    assert verify_open_license("") is False
 
 
 def test_social_models_serialization_and_state_transitions(tmp_path):

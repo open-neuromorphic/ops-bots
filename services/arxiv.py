@@ -161,11 +161,8 @@ async def scrape_paper_license(arxiv_id: str) -> Optional[str]:
 
 
 def verify_open_license(license_uri: str) -> bool:
-    """Returns True if the license is CC or Public Domain (includes NC/ND for Discord discussion)."""
-    if not license_uri:
-        return False
-    uri_lower = license_uri.lower()
-    return "creativecommons.org" in uri_lower or "publicdomain" in uri_lower
+    """Returns True only for permissive open licenses (CC BY, CC BY-SA, CC0/Public Domain), excluding NC/ND derivatives."""
+    return is_permissive_open_license(license_uri)
 
 
 def is_permissive_open_license(license_uri: Optional[str], license_display: Optional[str] = None) -> bool:

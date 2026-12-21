@@ -578,7 +578,9 @@ class ONRResearchCog(commands.GroupCog, group_name="onr", group_description="ONR
                 cached_latest = await asyncio.to_thread(cache_get, "latest_paper.json", "researchbot")
                 if cached_latest:
                     try:
-                        paper = ArxivPaper.model_validate_json(cached_latest.read_text(encoding="utf-8"))
+                        candidate = ArxivPaper.model_validate_json(cached_latest.read_text(encoding="utf-8"))
+                        if candidate.is_open_license and verify_open_license(candidate.license):
+                            paper = candidate
                     except Exception:
                         paper = None
                 if not paper:
@@ -612,7 +614,7 @@ class ONRResearchCog(commands.GroupCog, group_name="onr", group_description="ONR
                         submitted_by="manual_get",
                     )
 
-            if arxiv_id and not paper.is_open_license:
+            if arxiv_id and not (paper.is_open_license and verify_open_license(paper.license)):
                 from services.arxiv import format_license_uri
                 return await interaction.edit_original_response(
                     content=f"{OPEN_ACCESS_POLICY_MSG}\n\n*Detected License:* `{format_license_uri(paper.license)}`"

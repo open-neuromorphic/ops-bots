@@ -19,11 +19,10 @@ onr_stats_store = SQLiteStateStore(
 _opening_papers: set[str] = set()
 
 OPEN_ACCESS_POLICY_MSG = (
-    "❌ **Proprietary Paper Rejected**\n"
-    "This resource is not published under an approved open-access license. Proprietary or default arXiv-only licenses are not shared to the community channel or tracked for engagement.\n\n"
+    "❌ **Restricted or Proprietary Paper Rejected**\n"
+    "This resource is not published under a fully open license. Default arXiv-only licenses as well as Non-Commercial (NC) and No-Derivatives (ND) Creative Commons variants are excluded from the community feed.\n\n"
     "**Open Neuromorphic Open Definition:**\n"
-    "> We prioritize permissive licenses like **CC BY**, **CC BY-SA**, **MIT**, and **Apache 2.0**.\n"
-    "> While we still value and accept resources with Non-Commercial (NC) or No-Derivatives (ND) clauses, we strongly encourage full open access to allow the community to freely build upon your work.\n\n"
+    "> The ONR feed accepts permissive open licenses (**CC BY**, **CC BY-SA**, and **CC0 / Public Domain**) so the community can freely reuse, remix, and build upon shared work.\n\n"
     "📖 [Read our full Open Definition Policy](https://open-neuromorphic.org/about/governance/open-definition/)"
 )
 
