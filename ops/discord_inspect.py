@@ -426,19 +426,24 @@ def render_onboarding_md(snap: dict[str, Any]) -> str:
     for idx, p in enumerate(ob["prompts"], start=1):
         lines.append(f"## Prompt {idx}: {p['title']} (required={p['required']}, single_select={p['single_select']})")
         opts = sorted(p["options"], key=lambda o: (o.get("member_count") or -1), reverse=True)
+        tagged = g.get("humans_with_any_role") or humans
         for o in opts:
             cnt = o.get("member_count")
-            cnt_str = f" — **{cnt} members** ({100.0 * cnt / humans:.1f}%)" if (cnt is not None and humans) else ""
+            if cnt is not None and tagged and humans:
+                cnt_str = f" — **{cnt} members** ({100.0 * cnt / tagged:.1f}% of self-tagged; {100.0 * cnt / humans:.1f}% of server)"
+            else:
+                cnt_str = ""
             roles_str = ", ".join(f"@{r}" for r in o["roles"]) if o["roles"] else "none"
             chans_str = ", ".join(f"#{c}" for c in o["channels"]) if o["channels"] else "none"
             lines.append(f"- **{o['title']}**{cnt_str} | Roles: {roles_str} | Channels: {chans_str}")
         lines.append("")
 
     lines.append("## Top Server Roles by Member Count")
+    tagged = g.get("humans_with_any_role") or humans
     for r in sorted([r for r in snap["roles"] if not r["managed"]], key=lambda x: (x.get("member_count") or -1), reverse=True)[:35]:
         cnt = r.get("member_count")
         tag = " `[onboarding]`" if r.get("in_onboarding") else ""
-        cnt_str = f"**{cnt}** ({100.0 * cnt / humans:.1f}%)" if (cnt is not None and humans) else "n/a"
+        cnt_str = f"**{cnt}** ({100.0 * cnt / tagged:.1f}% self-tagged / {100.0 * cnt / humans:.1f}% total)" if (cnt is not None and tagged and humans) else "n/a"
         lines.append(f"- `@{r['name']}`: {cnt_str}{tag}")
     return "\n".join(lines)
 
