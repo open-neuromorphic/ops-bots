@@ -84,6 +84,31 @@ def _get_entity_glossary_xml(max_tier: str = "ec") -> str:
         return f"<entity_glossary>\n<![CDATA[\n{raw}\n]]>\n</entity_glossary>"
 
 
+def _get_cross_plane_state_xml() -> str:
+    path = Path(config.META_DIR) / "cross_plane_state.json"
+    if not path.exists():
+        return ""
+    raw = path.read_text(encoding="utf-8").strip()
+    if not raw:
+        return ""
+    safe_raw = raw.replace("]]>", "]]&gt;")
+    return f"<cross_plane_state>\n<![CDATA[\n{safe_raw}\n]]>\n</cross_plane_state>"
+
+
+def _get_partner_pipeline_xml(max_tier: str = "ec") -> str:
+    allowed_rank = TIER_RANKS.get("onr_dev", 2)
+    if TIER_RANKS.get(max_tier, 0) < allowed_rank:
+        return ""
+    path = Path(config.META_DIR) / "partner_pipeline.json"
+    if not path.exists():
+        return ""
+    raw = path.read_text(encoding="utf-8").strip()
+    if not raw:
+        return ""
+    safe_raw = raw.replace("]]>", "]]&gt;")
+    return f"<partner_pipeline>\n<![CDATA[\n{safe_raw}\n]]>\n</partner_pipeline>"
+
+
 def _prune_old_bundles(out_dir: Path, max_tier: str, keep: int = 5) -> int:
     if not out_dir.exists() or keep < 1:
         return 0
@@ -213,6 +238,14 @@ async def build_bundle(
     state_map = await _build_active_governance_map(max_tier=max_tier)
     if state_map:
         doc.append(state_map + "\n")
+
+    cross_plane_xml = await asyncio.to_thread(_get_cross_plane_state_xml)
+    if cross_plane_xml:
+        doc.append(cross_plane_xml + "\n")
+
+    partner_xml = await asyncio.to_thread(_get_partner_pipeline_xml, max_tier)
+    if partner_xml:
+        doc.append(partner_xml + "\n")
 
     doc.append("<operational_data>\n")
     doc.extend(content_chunks)

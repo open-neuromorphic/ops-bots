@@ -179,3 +179,51 @@ def test_generate_context_no_tests_excludes_test_suite():
     assert not any(p.relative_to(PROJECT_ROOT).as_posix().startswith("tests/") for p in without_tests)
     assert (PROJECT_ROOT / "config.py") in without_tests
     assert "no-tests" in build_ai_directive(exclude_tests=True)
+
+
+def test_generate_context_spec_mode_directive():
+    spec_directive = build_ai_directive(bot_name="onm-scribe", exclude_tests=True, mode="spec")
+    code_directive = build_ai_directive(bot_name="onm-scribe", exclude_tests=True, mode="code")
+
+    assert "AGENT HANDOFF / ARCHITECTURAL SPEC MODE" in spec_directive
+    assert "mode=`spec`" in spec_directive
+    assert "Do NOT emit full-file rewrites" in spec_directive
+    assert "AGENT HANDOFF / ARCHITECTURAL SPEC MODE" not in code_directive
+
+
+def test_cross_plane_state_and_partner_pipeline_xml(tmp_path, monkeypatch):
+    import config
+    from context_engine.builder import _get_cross_plane_state_xml, _get_partner_pipeline_xml
+    from ops.sync_cross_plane import build_cross_plane_state
+
+    (tmp_path / "cross_plane_state.json").write_text('{"schema_version": 1}', encoding="utf-8")
+    (tmp_path / "partner_pipeline.json").write_text('{"partners": []}', encoding="utf-8")
+    monkeypatch.setattr(config, "META_DIR", tmp_path)
+
+    cp_xml = _get_cross_plane_state_xml()
+    assert "<cross_plane_state>" in cp_xml and '"schema_version": 1' in cp_xml
+
+    assert _get_partner_pipeline_xml("public") == ""
+    assert "<partner_pipeline>" in _get_partner_pipeline_xml("ec")
+
+    fake_site = tmp_path / "site"
+    (fake_site / "content" / "neuromorphic-computing" / "hardware" / "chip-a").mkdir(parents=True)
+    (fake_site / "content" / "neuromorphic-computing" / "hardware" / "chip-a" / "index.md").write_text("---\ntitle: Chip A\n---\n", encoding="utf-8")
+    (fake_site / "content" / "ecosystem" / "directory" / "lab-a").mkdir(parents=True)
+    (fake_site / "content" / "ecosystem" / "directory" / "lab-a" / "index.md").write_text(
+        "---\ntitle: Lab A\ncollaboration_network:\n  enabled: true\n  status: active\n---\n",
+        encoding="utf-8",
+    )
+    state = build_cross_plane_state(
+        website_dir=fake_site,
+        discord_snapshot={
+            "captured_at": "2026-12-21T00:00:00Z",
+            "guild": {"name": "ONM", "human_members_counted": 100, "bot_members_counted": 5, "humans_with_any_role": 80},
+            "onboarding": {"prompts": []},
+            "channels": [],
+        },
+    )
+    assert state["website"]["hardware_guides_count"] == 1
+    assert state["website"]["ecosystem_directory"]["active_partners_count"] == 1
+    assert state["discord"]["self_tagged_pct"] == 80.0
+    assert isinstance(state["discord"]["scribe_monitored_channels"], dict)

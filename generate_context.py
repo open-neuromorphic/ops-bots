@@ -230,6 +230,7 @@ def build_ai_directive(
     scope_dir: str | None = None,
     since: str | None = None,
     exclude_tests: bool = False,
+    mode: str = "code",
 ) -> str:
     scope_parts = []
     if bot_name:
@@ -240,23 +241,25 @@ def build_ai_directive(
         scope_parts.append(f"since=`{since}`")
     if exclude_tests:
         scope_parts.append("no-tests")
+    if mode != "code":
+        scope_parts.append(f"mode=`{mode}`")
     scope_desc = ", ".join(scope_parts) if scope_parts else "full repository"
 
-    return f"""# SYSTEM PROMPT & CONTEXT — ONM OPS BOTS
-
-SCOPE: {scope_desc} (generated `{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}` from `{PROJECT_ROOT.name}`).
-TARGET: This bundle contains the **ONM Ops Bots** infrastructure codebase (`generate_context.py`), NOT an organizational history Context Engine bundle (which Scribe compiles at runtime via `context_engine/`, `/onm-context`, or `/onm-scribe`) and NOT the external Hugo website repository (`open-neuromorphic.github.io` is only a remote PR target for `onm-content-ops`).
-
-STACK & ARCHITECTURE:
-- Runtime: Python 3 + `discord.py` 2.4.0 (`GroupCog`, `DynamicItem` interactive menus) + Pydantic v2 (`pydantic-settings`) + `aiohttp` + Jinja2 + `BeautifulSoup4`/`lxml` + `Pillow` + Google Workspace APIs + `pytest`.
-- Multi-bot suite (`core/manifest.py`, `core/bot_factory.py`):
-  - `onm-scribe` (`run_onm_scribe.py`): server analytics/reporting (`pipeline/reporting/`) + AI Context Engine (`context_engine/`, `pipeline/summarize/`).
-  - `onm-content-ops` (`run_onm_content_ops.py`): GitHub issues & Hugo website PR automation (`pipeline/pr_automation/`) + calendar/Discord event sync (`cogs/event_ops.py`).
-  - `onm-research` (`run_onm_research.py`): ONR arXiv scraper, voting/thread state machine, weekly digest & handoffs (`pipeline/onr/`, `services/arxiv.py`).
-- LLM routing (`services/llm.py`): `TaskType.STRONG` and multimodal/vision requests route directly to Gemini (with model fallback chain) when `GEMINI_API_KEY` is set; `TaskType.FAST` tries local `llama.cpp` (`http://127.0.0.1:8080`) first with silent fallback to Gemini.
-- External data dir (`config.LIBRARY_BASE_DIR`, default `~/Documents/onm-library`): `sources/`, `artifacts/`, `meta/` (`entity_glossary.json`, `threads_ledger.json`, `pending_review.json`), `cache/` (volatile), `state/` (persistent).
-
-RULES:
+    if mode == "spec":
+        rules_block = """RULES (AGENT HANDOFF / ARCHITECTURAL SPEC MODE):
+1. **Purpose:** This bundle is being used for deep deterministic architecture, refactoring design, or exhaustive auditing before handing off execution to a coding agent (Antigravity) that has direct filesystem, git, and `pytest` access.
+2. **Output format (No giant heredocs):** Do NOT emit full-file rewrites, bash heredoc scripts, or commit messages unless explicitly asked. Instead produce:
+   - **Architecture & Root-Cause Analysis:** Exact invariants, callers, async/state hazards, and coupling points observed across the codebase.
+   - **File-by-File Change Contract:** Exact target paths, function/class signatures, Pydantic model or manifest changes, and behavioral rules to implement.
+   - **Edge Cases & Regression Risks:** Specific callers, Discord UI limits (`custom_id` <= 100 chars), tier boundaries, and failure modes to preserve.
+   - **Verification Plan:** Concrete `pytest` cases to add/run, `py_compile` / `ops/` checks, and runtime restart/sync requirements.
+3. **Ops Bots invariants to uphold:**
+   - **Layer separation:** `cogs/` -> `pipeline/` -> `services/` -> `models/`; Jinja2 prompts/reports in `templates/` via `utils/template.py`.
+   - **Async discipline:** Never block the `discord.py` event loop with sync I/O; wrap blocking work in `asyncio.to_thread(...)` or use `*_async` stores and `services/http.get_session()`.
+   - **Config, auth & state:** Settings from `config.py`; permissions via `utils/checks.require_clearance(...)`; persistent state in `STATE_DIR`, volatile data in `CACHE_DIR`; HITL summarization proposes to `meta/pending_review.json`.
+   - **Manifest closure:** Any new/renamed cog, entrypoint, or dependency must be reflected in `core/manifest.py` (`BOTS`/`CORE_FILES`)."""
+    else:
+        rules_block = """RULES:
 1. **Token efficiency:** No decorative comment blocks (e.g., `# ---` or `// ---`). Keep comments dense and purposeful.
 2. **Complete files only:** Always output complete file contents — never truncated snippets, ellipses placeholders, or raw diffs.
 3. **Delivery format & response-size budget:**
@@ -270,7 +273,23 @@ RULES:
    - **Config, auth & Discord utils:** Read settings/paths from `config.py` (`bot_config.json` + `secrets/.env`); enforce permissions with `utils/checks.require_clearance(...)`; resolve channels via `utils/discord_utils.resolve_text_channel(...)`.
    - **State vs. Cache & HITL:** Persistent state (`ONRState`, `MenuSession`) belongs in `services/state_store.py` (`STATE_DIR`); disposable payloads belong in `services/cache.py` (`CACHE_DIR`). AI summarization must propose updates to `meta/pending_review.json` and never silently mutate `threads_ledger.json`.
    - **Manifest & UI limits:** Update `core/manifest.py` (`BOTS`/`CORE_FILES`) when adding/renaming cogs, entrypoints, or dependencies. Interactive menus (`utils/menu_framework.py`) must keep `MenuButton` `custom_id` <= 100 chars.
-5. **Verification & Commit:** Include concrete testing/verification steps (e.g., `pytest`, `python -m py_compile`, relevant `ops/` checks, `onm-bot.service` restart or `/onm-sync` if slash command signatures changed) plus any follow-up/TODOs, and end every response with a commit message stating **WHY** and **GOAL**.
+5. **Verification & Commit:** Include concrete testing/verification steps (e.g., `pytest`, `python -m py_compile`, relevant `ops/` checks, `onm-bot.service` restart or `/onm-sync` if slash command signatures changed) plus any follow-up/TODOs, and end every response with a commit message stating **WHY** and **GOAL**."""
+
+    return f"""# SYSTEM PROMPT & CONTEXT - ONM OPS BOTS
+
+SCOPE: {scope_desc} (generated `{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}` from `{PROJECT_ROOT.name}`).
+TARGET: This bundle contains the **ONM Ops Bots** infrastructure codebase (`generate_context.py`), NOT an organizational history Context Engine bundle (which Scribe compiles at runtime via `context_engine/`, `/onm-context`, or `/onm-scribe`) and NOT the external Hugo website repository (`open-neuromorphic.github.io` is only a remote PR target for `onm-content-ops`).
+
+STACK & ARCHITECTURE:
+- Runtime: Python 3 + `discord.py` 2.4.0 (`GroupCog`, `DynamicItem` interactive menus) + Pydantic v2 (`pydantic-settings`) + `aiohttp` + Jinja2 + `BeautifulSoup4`/`lxml` + `Pillow` + Google Workspace APIs + `pytest`.
+- Multi-bot suite (`core/manifest.py`, `core/bot_factory.py`):
+  - `onm-scribe` (`run_onm_scribe.py`): server analytics/reporting (`pipeline/reporting/`) + AI Context Engine (`context_engine/`, `pipeline/summarize/`) + read-only ops inspection (`ops/discord_inspect.py`, `ops/sync_cross_plane.py`).
+  - `onm-content-ops` (`run_onm_content_ops.py`): GitHub issues & Hugo website PR automation (`pipeline/pr_automation/`) + calendar/Discord event sync (`cogs/event_ops.py`).
+  - `onm-research` (`run_onm_research.py`): ONR arXiv scraper, voting/thread state machine, weekly digest & handoffs (`pipeline/onr/`, `services/arxiv.py`).
+- LLM routing (`services/llm.py`): `TaskType.STRONG` and multimodal/vision requests route directly to Gemini (with model fallback chain) when `GEMINI_API_KEY` is set; `TaskType.FAST` tries local `llama.cpp` (`http://127.0.0.1:8080`) first with silent fallback to Gemini.
+- External data dir (`config.LIBRARY_BASE_DIR`, default `~/Documents/onm-library`): `sources/`, `artifacts/`, `meta/` (`entity_glossary.json`, `threads_ledger.json`, `pending_review.json`, `cross_plane_state.json`, `partner_pipeline.json`), `cache/` (volatile), `state/` (persistent).
+
+{rules_block}
 """
 
 
@@ -326,18 +345,21 @@ def create_context_file(
     with_git_history: bool = False,
     out_path: str | None = None,
     exclude_tests: bool = False,
+    mode: str = "code",
 ) -> None:
     log(f"Project Root: {PROJECT_ROOT}")
 
     if out_path:
         target_output_file = Path(out_path).resolve()
     elif bot_name:
-        target_output_file = TMP_DIR / f"context-{bot_name}.md"
+        suffix = "-spec" if mode == "spec" else ""
+        target_output_file = TMP_DIR / f"context-{bot_name}{suffix}.md"
     elif scope_dir:
         slug = scope_dir.strip("/").replace("/", "_") or "root"
-        target_output_file = TMP_DIR / f"context-{slug}.md"
+        suffix = "-spec" if mode == "spec" else ""
+        target_output_file = TMP_DIR / f"context-{slug}{suffix}.md"
     else:
-        target_output_file = TMP_DIR / DEFAULT_OUTPUT_FILENAME
+        target_output_file = TMP_DIR / ("ops-bots-spec-dump.md" if mode == "spec" else DEFAULT_OUTPUT_FILENAME)
 
     try:
         target_output_file.parent.mkdir(parents=True, exist_ok=True)
@@ -353,7 +375,7 @@ def create_context_file(
 
     sections = [
         build_ai_directive(
-            bot_name=bot_name, scope_dir=scope_dir, since=since, exclude_tests=exclude_tests
+            bot_name=bot_name, scope_dir=scope_dir, since=since, exclude_tests=exclude_tests, mode=mode
         ),
         build_directory_map(all_repo_files),
     ]
@@ -425,6 +447,12 @@ def main() -> None:
     parser.add_argument("--since", type=str, default=None, help="Only bundle files changed since a git ref or 'yesterday'.")
     parser.add_argument("--with-git-history", action="store_true", help="Include the last 10 git commits in the bundle.")
     parser.add_argument("--no-tests", action="store_true", help="Exclude the tests/ directory from bundled source files.")
+    parser.add_argument(
+        "--mode",
+        choices=["code", "spec"],
+        default="code",
+        help="Prompt directive mode: 'code' (complete files/heredoc apply scripts) or 'spec' (architectural spec & contracts for coding-agent handoff).",
+    )
     parser.add_argument("--out", type=str, default=None, help="Optional custom output file path.")
     args = parser.parse_args()
 
@@ -435,6 +463,7 @@ def main() -> None:
         with_git_history=args.with_git_history,
         out_path=args.out,
         exclude_tests=args.no_tests,
+        mode=args.mode,
     )
 
 
