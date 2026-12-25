@@ -4,8 +4,9 @@ Strictly read-only cross-plane state compiler for ONM.
 
 Collects compact, non-sensitive operational ground truth from:
 1. Live Discord taxonomy & onboarding (via ops/discord_inspect.py, read-only)
-2. Local open-neuromorphic.github.io content directories (Hardware, Software, Ecosystem Directory)
-3. Canonical ONM open-license policy & Scribe monitored channels
+2. Local open-neuromorphic.github.io compiled SSOTs (data/site_graph.json,
+   data/organizations.toml, data/governance.toml, data/schema.toml) & content directories
+3. Local open-neuromorphic/communications ratified policies & governance docs
 
 Writes atomically to ~/Documents/onm-library/meta/cross_plane_state.json so both
 Antigravity and AI Studio EC XML bundles (context_engine/builder.py) share the exact same snapshot.
@@ -16,6 +17,7 @@ import argparse
 import json
 import re
 import sys
+import tomllib
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -28,6 +30,7 @@ import config
 from models.meta import atomic_write_text
 
 DEFAULT_WEBSITE_DIR = Path("/home/iguana/Projects/WebstormProjects/open-neuromorphic.github.io")
+DEFAULT_COMMUNICATIONS_DIR = Path("/home/iguana/Projects/WebstormProjects/communications")
 
 
 def _extract_yaml_frontmatter(text: str) -> str:
@@ -65,6 +68,123 @@ def _count_leaf_bundles(section_dir: Path, recursive: bool = False) -> list[str]
     return slugs
 
 
+def _load_toml(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        with path.open("rb") as f:
+            data = tomllib.load(f)
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _summarize_site_graph(website_dir: Path) -> dict[str, Any] | None:
+    sg_path = website_dir / "data" / "site_graph.json"
+    if not sg_path.is_file():
+        return None
+    try:
+        sg = json.loads(sg_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+    meta = sg.get("meta") or {}
+    initiatives = sg.get("initiatives") or {}
+    initiatives_by_state: dict[str, list[str]] = {}
+    for slug, entry in sorted(initiatives.items()):
+        if isinstance(entry, dict):
+            state = str(entry.get("state") or "unknown")
+            initiatives_by_state.setdefault(state, []).append(slug)
+
+    contributors = sg.get("contributors") or {}
+    by_slug = contributors.get("by_slug") or {}
+    voting_members = contributors.get("voting_members") or []
+    stewardship = sg.get("stewardship") or {}
+
+    return {
+        "schema_version": meta.get("schema_version"),
+        "counts": meta.get("counts") or {},
+        "initiatives_by_state": initiatives_by_state,
+        "stewardship_sections": sorted(stewardship.keys()),
+        "contributors_summary": {
+            "total_profiles": len(by_slug),
+            "directory_counts": contributors.get("directory_counts") or {},
+            "voting_members_count": len(voting_members),
+        },
+    }
+
+
+def _summarize_organizations(website_dir: Path) -> dict[str, Any] | None:
+    raw = _load_toml(website_dir / "data" / "organizations.toml")
+    if not raw:
+        return None
+    orgs = raw.get("organizations") or []
+    by_kind: dict[str, int] = {}
+    entries: list[dict[str, Any]] = []
+    for o in orgs:
+        if not isinstance(o, dict) or not o.get("slug"):
+            continue
+        kind = str(o.get("kind") or "unknown")
+        by_kind[kind] = by_kind.get(kind, 0) + 1
+        entries.append({
+            "slug": o["slug"],
+            "name": o.get("name") or o["slug"],
+            "kind": kind,
+            "has_website": bool(o.get("website")),
+        })
+    entries.sort(key=lambda e: e["slug"])
+    return {
+        "count": len(entries),
+        "by_kind": dict(sorted(by_kind.items())),
+        "entries": entries,
+    }
+
+
+def _summarize_governance(website_dir: Path) -> dict[str, Any] | None:
+    raw = _load_toml(website_dir / "data" / "governance.toml")
+    if not raw:
+        return None
+    clt = [
+        {"slug": e.get("slug"), "role": e.get("role"), "since": e.get("since")}
+        for e in (raw.get("core_leadership_team") or [])
+        if isinstance(e, dict)
+    ]
+    voting = [
+        e.get("slug") or e.get("name")
+        for e in (raw.get("voting_members") or [])
+        if isinstance(e, dict) and (e.get("slug") or e.get("name"))
+    ]
+    founders = [
+        e.get("slug")
+        for e in (raw.get("founders") or [])
+        if isinstance(e, dict) and e.get("slug")
+    ]
+    return {
+        "core_leadership_team": clt,
+        "voting_members_count": len(voting),
+        "voting_members": voting,
+        "founders": founders,
+    }
+
+
+def _summarize_schema(website_dir: Path) -> dict[str, Any] | None:
+    raw = _load_toml(website_dir / "data" / "schema.toml")
+    if not raw:
+        return None
+    enums = raw.get("enums") or {}
+    deprecated = [
+        d.get("key")
+        for d in (raw.get("deprecated_keys") or [])
+        if isinstance(d, dict) and d.get("key")
+    ]
+    return {
+        "initiative_statuses": enums.get("initiative_statuses") or [],
+        "organization_kinds": enums.get("organization_kinds") or [],
+        "governance_sources": enums.get("governance_sources") or [],
+        "deprecated_keys": deprecated,
+    }
+
+
 def summarize_website_directories(website_dir: Path) -> dict[str, Any]:
     if not website_dir.is_dir():
         return {"available": False, "path": str(website_dir)}
@@ -100,7 +220,7 @@ def summarize_website_directories(website_dir: Path) -> dict[str, Any]:
             else:
                 listed_orgs.append(slug)
 
-    return {
+    result: dict[str, Any] = {
         "available": True,
         "source_path": str(website_dir),
         "hardware_guides_count": len(hw_slugs),
@@ -118,7 +238,43 @@ def summarize_website_directories(website_dir: Path) -> dict[str, Any]:
             "ecosystem_directory": "/ecosystem/directory/",
             "collaboration_network": "/supporters/collaboration-network/",
             "supporters": "/supporters/",
+            "knowledge_graph": "/graph.json",
+            "llms_txt": "/llms.txt",
+            "search_index": "/searchindex.json",
         },
+    }
+
+    site_graph = _summarize_site_graph(website_dir)
+    if site_graph is not None:
+        result["site_graph"] = site_graph
+    orgs = _summarize_organizations(website_dir)
+    if orgs is not None:
+        result["organizations"] = orgs
+    gov = _summarize_governance(website_dir)
+    if gov is not None:
+        result["governance"] = gov
+    schema = _summarize_schema(website_dir)
+    if schema is not None:
+        result["schema"] = schema
+
+    return result
+
+
+def summarize_communications_repo(communications_dir: Path) -> dict[str, Any]:
+    if not communications_dir.is_dir():
+        return {"available": False, "path": str(communications_dir)}
+    docs_dir = communications_dir / "docs"
+    charter = docs_dir / "ONM-Organisational-Charter.md"
+    policies_dir = docs_dir / "policies"
+    sponsorships_dir = docs_dir / "sponsorships"
+    policies = sorted(p.relative_to(communications_dir).as_posix() for p in policies_dir.glob("*.md")) if policies_dir.is_dir() else []
+    sponsorships = sorted(p.relative_to(communications_dir).as_posix() for p in sponsorships_dir.glob("*.md")) if sponsorships_dir.is_dir() else []
+    return {
+        "available": True,
+        "source_path": str(communications_dir),
+        "charter_present": charter.is_file(),
+        "policy_docs": policies,
+        "sponsorship_docs": sponsorships,
     }
 
 
@@ -181,6 +337,7 @@ def build_cross_plane_state(
     website_dir: Path,
     skip_discord: bool = False,
     discord_snapshot: dict[str, Any] | None = None,
+    communications_dir: Path | None = DEFAULT_COMMUNICATIONS_DIR,
 ) -> dict[str, Any]:
     discord_section: dict[str, Any]
     if discord_snapshot is not None:
@@ -192,8 +349,8 @@ def build_cross_plane_state(
         snap = collect_snapshot(include_members=True)
         discord_section = summarize_discord_snapshot(snap)
 
-    return {
-        "schema_version": 1,
+    state: dict[str, Any] = {
+        "schema_version": 2,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "open_policy": {
             "canonical_doc": "communications/docs/policies/open-definition.md",
@@ -203,6 +360,9 @@ def build_cross_plane_state(
         "discord": discord_section,
         "website": summarize_website_directories(website_dir),
     }
+    if communications_dir is not None:
+        state["communications"] = summarize_communications_repo(communications_dir)
+    return state
 
 
 def main() -> None:
@@ -214,6 +374,12 @@ def main() -> None:
         type=Path,
         default=DEFAULT_WEBSITE_DIR,
         help="Path to local open-neuromorphic.github.io checkout or worktree.",
+    )
+    parser.add_argument(
+        "--communications-dir",
+        type=Path,
+        default=DEFAULT_COMMUNICATIONS_DIR,
+        help="Path to local open-neuromorphic/communications checkout.",
     )
     parser.add_argument(
         "--skip-discord",
@@ -228,7 +394,11 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    state = build_cross_plane_state(website_dir=args.website_dir, skip_discord=args.skip_discord)
+    state = build_cross_plane_state(
+        website_dir=args.website_dir,
+        skip_discord=args.skip_discord,
+        communications_dir=args.communications_dir,
+    )
     out_path = args.out.resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_text(out_path, json.dumps(state, indent=2) + "\n")

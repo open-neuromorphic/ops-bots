@@ -223,7 +223,82 @@ def test_cross_plane_state_and_partner_pipeline_xml(tmp_path, monkeypatch):
             "channels": [],
         },
     )
+    assert state["schema_version"] == 2
     assert state["website"]["hardware_guides_count"] == 1
     assert state["website"]["ecosystem_directory"]["active_partners_count"] == 1
+    assert state["website"]["canonical_routes"]["knowledge_graph"] == "/graph.json"
     assert state["discord"]["self_tagged_pct"] == 80.0
     assert isinstance(state["discord"]["scribe_monitored_channels"], dict)
+
+
+def test_sync_cross_plane_compiled_ssots_and_reconcile_entities(tmp_path):
+    import json
+    from ops.sync_cross_plane import build_cross_plane_state
+    from ops.reconcile_entities import reconcile_entities
+
+    site = tmp_path / "site"
+    (site / "data").mkdir(parents=True)
+    (site / "data" / "site_graph.json").write_text(json.dumps({
+        "meta": {"schema_version": 1, "counts": {"contributors": 2, "organizations": 1}},
+        "initiatives": {"onr": {"state": "active"}},
+        "stewardship": {"neuromorphic-computing/hardware": {}},
+        "contributors": {
+            "by_slug": {"alice-smith": {}, "jens-e-pedersen": {}},
+            "directory": [
+                {"slug": "alice-smith", "title": "alice smith"},
+                {"slug": "jens-e-pedersen", "title": "jens e. pedersen"},
+            ],
+            "directory_counts": {"all": 2},
+            "voting_members": ["alice-smith", "jens-e-pedersen"],
+        },
+    }), encoding="utf-8")
+    (site / "data" / "organizations.toml").write_text(
+        '[[organizations]]\nslug = "lab-one"\nname = "Lab One"\nkind = "research-lab"\nwebsite = "https://example.org"\n',
+        encoding="utf-8",
+    )
+    (site / "data" / "governance.toml").write_text(
+        '[[core_leadership_team]]\nslug = "alice-smith"\nrole = "Governance Chair"\nsince = "2026-02-08"\n'
+        '[[voting_members]]\nslug = "jens-e-pedersen"\n'
+        '[[voting_members]]\nname = "Bob Jones"\n',
+        encoding="utf-8",
+    )
+    (site / "data" / "schema.toml").write_text(
+        '[enums]\ninitiative_statuses = ["active", "paused"]\norganization_kinds = ["research-lab"]\n'
+        'governance_sources = ["core_leadership_team"]\n[[deprecated_keys]]\nkey = "active_product"\n',
+        encoding="utf-8",
+    )
+
+    comms = tmp_path / "comms"
+    (comms / "docs" / "policies").mkdir(parents=True)
+    (comms / "docs" / "ONM-Organisational-Charter.md").write_text("# Charter\n", encoding="utf-8")
+    (comms / "docs" / "policies" / "open-definition.md").write_text("# Open\n", encoding="utf-8")
+
+    state = build_cross_plane_state(website_dir=site, skip_discord=True, communications_dir=comms)
+    assert state["website"]["site_graph"]["initiatives_by_state"] == {"active": ["onr"]}
+    assert state["website"]["organizations"]["count"] == 1
+    assert state["website"]["governance"]["voting_members_count"] == 2
+    assert state["website"]["schema"]["deprecated_keys"] == ["active_product"]
+    assert state["communications"]["charter_present"] is True
+    assert state["communications"]["policy_docs"] == ["docs/policies/open-definition.md"]
+
+    meta = tmp_path / "meta"
+    meta.mkdir()
+    (meta / "entity_glossary.json").write_text(json.dumps({
+        "known_non_persons": ["ONM Bot"],
+        "alice-smith": {"canonical_name": "Alice Smith", "role": "Chair", "notes": "alice.private@example.com"},
+        "jens-egholm-pedersen": {"canonical_name": "Jens E. Pedersen", "transcript_aliases": ["Jens E. Pedersen"]},
+        "bob-jones": {"canonical_name": "Bob Jones"},
+    }), encoding="utf-8")
+    (meta / "partner_pipeline.json").write_text(json.dumps({
+        "partners": [
+            {"slug": "lab-one", "organization": "Lab One", "stage": "active", "website_status": "live"},
+            {"slug": "lab-two", "organization": "Lab Two", "stage": "warm", "website_status": "not_listed"},
+        ]
+    }), encoding="utf-8")
+
+    report = reconcile_entities(website_dir=site, meta_dir=meta)
+    assert report["pii_boundary"]["private_email_leaks"] == 0
+    assert report["governance"]["entries_without_slug"][0]["glossary_match"] == "bob-jones"
+    assert report["governance"]["slug_mismatches"][0]["website_slug"] == "jens-e-pedersen"
+    assert report["governance"]["slug_mismatches"][0]["glossary_slug"] == "jens-egholm-pedersen"
+    assert report["organizations"]["partners_missing_in_organizations_toml"][0]["slug"] == "lab-two"
