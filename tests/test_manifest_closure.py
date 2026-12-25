@@ -189,6 +189,27 @@ def test_generate_context_spec_mode_directive():
     assert "mode=`spec`" in spec_directive
     assert "Do NOT emit full-file rewrites" in spec_directive
     assert "AGENT HANDOFF / ARCHITECTURAL SPEC MODE" not in code_directive
+    assert "ops/reconcile_entities.py" in code_directive
+
+
+def test_generate_context_cli_v5_parity(tmp_path):
+    from generate_context import create_context_file
+
+    out_path = tmp_path / "bot-spec.md"
+    written = create_context_file(
+        bot_name="onm-scribe",
+        exclude_tests=True,
+        mode="spec",
+        with_git_history=False,
+        with_diagnostics=False,
+        out_path=str(out_path),
+        clipboard=False,
+    )
+    assert written == out_path.resolve()
+    text = out_path.read_text(encoding="utf-8")
+    assert "AGENT HANDOFF / ARCHITECTURAL SPEC MODE" in text
+    assert "ops/reconcile_entities.py" in text
+    assert "\n**tests/" not in text.split("## CODEBASE SOURCE FILES", 1)[1]
 
 
 def test_cross_plane_state_and_partner_pipeline_xml(tmp_path, monkeypatch):
