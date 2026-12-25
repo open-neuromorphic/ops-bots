@@ -323,3 +323,17 @@ def test_sync_cross_plane_compiled_ssots_and_reconcile_entities(tmp_path):
     assert report["governance"]["slug_mismatches"][0]["website_slug"] == "jens-e-pedersen"
     assert report["governance"]["slug_mismatches"][0]["glossary_slug"] == "jens-egholm-pedersen"
     assert report["organizations"]["partners_missing_in_organizations_toml"][0]["slug"] == "lab-two"
+
+    # Explicit website_slug mapping clears the slug mismatch cleanly
+    (meta / "entity_glossary.json").write_text(json.dumps({
+        "known_non_persons": ["ONM Bot"],
+        "alice-smith": {"canonical_name": "Alice Smith", "role": "Chair"},
+        "jens-egholm-pedersen": {
+            "canonical_name": "Jens E. Pedersen",
+            "website_slug": "jens-e-pedersen",
+        },
+        "bob-jones": {"canonical_name": "Bob Jones"},
+    }), encoding="utf-8")
+    report2 = reconcile_entities(website_dir=site, meta_dir=meta)
+    assert report2["governance"]["slug_mismatches"] == []
+    assert report2["contributors"]["glossary_to_site_slug_mismatches"] == []

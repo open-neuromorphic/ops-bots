@@ -59,15 +59,22 @@ def _first_last_key(value: str) -> str | None:
     return f"{tokens[0]}:{tokens[-1]}"
 
 
-def _build_glossary_lookup(glossary: dict[str, Any]) -> tuple[dict[str, EntityEntry], dict[str, str], dict[str, str]]:
+def _build_glossary_lookup(
+    glossary: dict[str, Any],
+) -> tuple[dict[str, EntityEntry], dict[str, str], dict[str, str], dict[str, str]]:
     entries: dict[str, EntityEntry] = {}
     alias_to_slug: dict[str, str] = {}
+    website_to_glossary: dict[str, str] = {}
     fl_candidates: dict[str, set[str]] = {}
     for slug, val in glossary.items():
         if slug == "known_non_persons" or not isinstance(val, EntityEntry):
             continue
         entries[slug] = val
         alias_to_slug[_norm_key(slug)] = slug
+        if val.website_slug and val.website_slug.strip():
+            ws = val.website_slug.strip()
+            website_to_glossary[ws] = slug
+            alias_to_slug[_norm_key(ws)] = slug
         candidates = [
             val.canonical_name,
             *(val.transcript_aliases or []),
@@ -83,7 +90,7 @@ def _build_glossary_lookup(glossary: dict[str, Any]) -> tuple[dict[str, EntityEn
         if fl_slug:
             fl_candidates.setdefault(fl_slug, set()).add(slug)
     unique_fl = {k: next(iter(v)) for k, v in fl_candidates.items() if len(v) == 1}
-    return entries, alias_to_slug, unique_fl
+    return entries, alias_to_slug, unique_fl, website_to_glossary
 
 
 def _audit_pii_boundary(website_dir: Path, glossary_path: Path) -> dict[str, Any]:
@@ -134,7 +141,7 @@ def reconcile_entities(website_dir: Path, meta_dir: Path) -> dict[str, Any]:
     partner_path = meta_dir / "partner_pipeline.json"
 
     glossary_raw = load_entity_glossary(glossary_path, strict=True) if glossary_path.is_file() else {}
-    glossary_entries, alias_to_slug, unique_fl_glossary = _build_glossary_lookup(glossary_raw)
+    glossary_entries, alias_to_slug, unique_fl_glossary, website_to_glossary = _build_glossary_lookup(glossary_raw)
 
     gov = _load_toml(website_dir / "data" / "governance.toml")
     orgs_raw = _load_toml(website_dir / "data" / "organizations.toml")
@@ -187,7 +194,7 @@ def reconcile_entities(website_dir: Path, meta_dir: Path) -> dict[str, Any]:
                 continue
             if slug not in site_contrib_slugs and slug not in gov_missing_profile:
                 gov_missing_profile.append(slug)
-            if slug in glossary_entries:
+            if slug in glossary_entries or slug in website_to_glossary:
                 continue
             resolved = alias_to_slug.get(_norm_key(slug))
             if not resolved and slug in site_dir_by_slug:
@@ -208,8 +215,13 @@ def reconcile_entities(website_dir: Path, meta_dir: Path) -> dict[str, Any]:
 
     glossary_slug_mismatches: list[dict[str, str]] = []
     glossary_without_site_profile: list[dict[str, str]] = []
+    explicit_matched_site_slugs: set[str] = set()
     for g_slug, g_entry in sorted(glossary_entries.items()):
         if g_slug in site_contrib_slugs:
+            explicit_matched_site_slugs.add(g_slug)
+            continue
+        if g_entry.website_slug and g_entry.website_slug in site_contrib_slugs:
+            explicit_matched_site_slugs.add(g_entry.website_slug)
             continue
         site_match = site_name_to_slug.get(_norm_key(g_entry.canonical_name)) if g_entry.canonical_name else None
         if not site_match and g_entry.canonical_name:
@@ -231,7 +243,7 @@ def reconcile_entities(website_dir: Path, meta_dir: Path) -> dict[str, Any]:
                 "role": g_entry.role or "",
             })
 
-    matched_site_slugs = {g for g in glossary_entries if g in site_contrib_slugs} | {
+    matched_site_slugs = explicit_matched_site_slugs | {
         m["website_slug"] for m in glossary_slug_mismatches
     }
     site_contributors_not_in_glossary = sorted(site_contrib_slugs - matched_site_slugs)
