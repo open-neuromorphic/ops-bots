@@ -43,6 +43,7 @@ LEAKAGE_PATTERNS = (
     re.compile(r"do not include any extra text outside of the json", re.IGNORECASE),
     re.compile(r"^\s*wait\s*[-—]\s*no!", re.IGNORECASE),
 )
+STRICT_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 def _resolve_path(raw: str | None, library_dir: Path) -> Path | None:
@@ -85,6 +86,7 @@ def validate_library(library_dir: Path, test_bundles: bool = False) -> dict[str,
         "active_entries": 0,
         "excluded_entries": 0,
         "malformed_entries": 0,
+        "non_iso_dates": [],
         "broken_source_paths": [],
         "empty_source_files": [],
         "broken_summary_paths": [],
@@ -117,6 +119,9 @@ def validate_library(library_dir: Path, test_bundles: bool = False) -> dict[str,
         lib_stats["total_entries"] = len(raw_lib)
 
         for eid, raw_entry in raw_lib.items():
+            raw_date = raw_entry.get("date") if isinstance(raw_entry, dict) else None
+            if not isinstance(raw_date, str) or not STRICT_ISO_DATE_RE.match(raw_date):
+                lib_stats["non_iso_dates"].append(f"{eid}:{raw_date!r}")
             try:
                 entry = LibraryEntry.model_validate(raw_entry)
             except Exception as exc:
@@ -157,6 +162,8 @@ def validate_library(library_dir: Path, test_bundles: bool = False) -> dict[str,
         lib_stats["by_tier"] = dict(by_tier)
         lib_stats["by_prompt_version"] = dict(by_pv)
 
+        if lib_stats["non_iso_dates"]:
+            errors.append(f"{len(lib_stats['non_iso_dates'])} library.json entries have non-ISO dates (expected YYYY-MM-DD): {lib_stats['non_iso_dates'][:5]}")
         if lib_stats["broken_source_paths"]:
             errors.append(f"{len(lib_stats['broken_source_paths'])} active entries have missing source_path")
         if lib_stats["broken_summary_paths"]:
@@ -189,7 +196,16 @@ def validate_library(library_dir: Path, test_bundles: bool = False) -> dict[str,
     if threads_p.is_file():
         try:
             tl = load_threads_ledger(threads_p, strict=True)
-            meta_report["threads_ledger"] = {"ok": True, "threads": len(tl)}
+            bad_tl_dates = []
+            for tid, tentry in tl.items():
+                if tentry.last_updated and not STRICT_ISO_DATE_RE.match(tentry.last_updated):
+                    bad_tl_dates.append(f"{tid}.last_updated={tentry.last_updated!r}")
+                for h in tentry.history or []:
+                    if h.date and not STRICT_ISO_DATE_RE.match(h.date):
+                        bad_tl_dates.append(f"{tid}.history={h.date!r}")
+            meta_report["threads_ledger"] = {"ok": len(bad_tl_dates) == 0, "threads": len(tl), "non_iso_dates": bad_tl_dates}
+            if bad_tl_dates:
+                errors.append(f"threads_ledger.json has non-ISO dates: {bad_tl_dates[:5]}")
         except Exception as exc:
             meta_report["threads_ledger"] = {"ok": False, "error": str(exc)}
             errors.append(f"threads_ledger.json strict validation failed: {exc}")
@@ -243,6 +259,7 @@ def validate_library(library_dir: Path, test_bundles: bool = False) -> dict[str,
     summary_report: dict[str, Any] = {
         "checked": 0,
         "missing_frontmatter": [],
+        "non_iso_source_dates": [],
         "suspicious_content": [],
         "short_summaries": [],
         "orphaned_files": [],
@@ -257,6 +274,9 @@ def validate_library(library_dir: Path, test_bundles: bool = False) -> dict[str,
             fm, body = _split_frontmatter(txt)
             if not fm or not {"source_id", "audience_tier"}.issubset(fm.keys()):
                 summary_report["missing_frontmatter"].append(sp.name)
+            s_date = fm.get("source_date")
+            if s_date and not STRICT_ISO_DATE_RE.match(s_date):
+                summary_report["non_iso_source_dates"].append(f"{sp.name}:{s_date!r}")
             stripped_body = body.strip()
             is_bypass = "bypass" in (fm.get("model_used") or "").lower()
             if not stripped_body or (not is_bypass and len(stripped_body) < 80):
@@ -264,6 +284,8 @@ def validate_library(library_dir: Path, test_bundles: bool = False) -> dict[str,
             if (stripped_body.startswith("{") and stripped_body.endswith("}")) or any(p.search(stripped_body) for p in LEAKAGE_PATTERNS):
                 summary_report["suspicious_content"].append(sp.name)
 
+        if summary_report["non_iso_source_dates"]:
+            errors.append(f"{len(summary_report['non_iso_source_dates'])} summaries have non-ISO source_date: {summary_report['non_iso_source_dates'][:5]}")
         if summary_report["suspicious_content"]:
             errors.append(f"{len(summary_report['suspicious_content'])} summaries contain raw JSON or LLM meta-leakage")
         if summary_report["missing_frontmatter"]:

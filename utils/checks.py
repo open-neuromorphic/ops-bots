@@ -9,7 +9,12 @@ def _has_permission(member: discord.Member, operation: str = "ec_admin") -> bool
         return False
     if perms.administrator:
         return True
-    allowed_role_ids = set(config.OPERATION_ROLES.get(operation, []))
+    if operation in ("ec_admin", "core_leadership"):
+        allowed_role_ids = set(config.OPERATION_ROLES.get("core_leadership", [])) | set(
+            config.OPERATION_ROLES.get("ec_admin", [])
+        )
+    else:
+        allowed_role_ids = set(config.OPERATION_ROLES.get(operation, []))
     user_role_ids = {role.id for role in getattr(member, "roles", [])}
     return bool(allowed_role_ids.intersection(user_role_ids))
 

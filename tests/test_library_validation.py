@@ -364,3 +364,81 @@ def test_build_library_bundle_presets_and_receipt(isolated_library_env):
     assert receipt_ag["internal_notes_stripped"] is True
     assert "Secret EC Meeting" in out_ag.read_text(encoding="utf-8")
     assert "INTERNAL_ONLY" not in out_ag.read_text(encoding="utf-8")
+
+
+def test_iso_date_normalization_and_strict_validation(isolated_library_env):
+    from models.library import LibraryEntry, normalize_iso_date
+
+    assert normalize_iso_date("2026-11.14") == "2026-11-14"
+    assert normalize_iso_date("2026/05/03") == "2026-05-03"
+    assert normalize_iso_date("2026-12-01T10:00:00Z") == "2026-12-01"
+    assert normalize_iso_date("2026-07") == "2026-07-01"
+    with pytest.raises(ValueError):
+        normalize_iso_date("2026-13-45")
+
+    entry = LibraryEntry(id="ec:1", title="T", date="2026-11.14", source_type="ec_transcript", category_tag="ec-meeting", audience_tier="core_leadership")
+    assert entry.date == "2026-11-14"
+    assert entry.audience_tier == "ec"
+
+    sum_dir = isolated_library_env / "artifacts" / "summaries"
+    meta_dir = isolated_library_env / "meta"
+    sum_dir.mkdir(parents=True, exist_ok=True)
+    meta_dir.mkdir(parents=True, exist_ok=True)
+    bad_sum = sum_dir / "summary_bad_date.md"
+    bad_sum.write_text("---\nsource_id: ec:bad\nsource_date: 2026-11.14\naudience_tier: ec\n---\n\n" + ("Valid prose " * 15), encoding="utf-8")
+    (isolated_library_env / "library.json").write_text(json.dumps({
+        "ec:bad": {
+            "id": "ec:bad",
+            "title": "Bad Date",
+            "date": "2026-11.14",
+            "source_type": "ec_transcript",
+            "category_tag": "ec-meeting",
+            "summary_path": str(bad_sum),
+            "audience_tier": "ec",
+        }
+    }), encoding="utf-8")
+
+    rep = validate_library(isolated_library_env, test_bundles=False)
+    assert rep["ok"] is False
+    assert any("non-ISO dates" in e for e in rep["errors"])
+    assert any("non-ISO source_date" in e for e in rep["errors"])
+
+
+def test_core_leadership_alias_layer_and_fireflies_rules(isolated_library_env, monkeypatch):
+    from models.fireflies import FirefliesOverride
+    from ops.build_library_bundle import build_preset_bundle
+    from pipeline.ingest.fireflies import classify_fireflies_meeting
+    from utils.checks import _has_permission
+
+    req = ContextBuildRequest(profile="compact", max_tier="core_leadership")
+    assert req.max_tier == "ec"
+
+    ov = FirefliesOverride(audience_tier="core_leadership")
+    assert ov.audience_tier == "ec"
+
+    role = MagicMock()
+    role.id = 424242
+    member = MagicMock()
+    member.guild_permissions.administrator = False
+    member.roles = [role]
+    monkeypatch.setattr(config, "OPERATION_ROLES", {"ec_admin": [424242], "core_leadership": [424242]})
+    assert _has_permission(member, "core_leadership") is True
+    assert _has_permission(member, "ec_admin") is True
+
+    monkeypatch.setattr(config, "FIREFLIES_CLASSIFICATION_RULES", [
+        {"pattern": r"(?i)\b(core\s*leadership|ec\s*meeting|executive\s*committee)\b|^ec$", "source_type": "ec_transcript", "category_tag": "ec-meeting", "audience_tier": "ec"},
+        {"pattern": r"(?i)(onr\s*weekly|\bspiker\b|polito|politecnico|exploring\s+fpga\s+collaboration)", "source_type": "meeting_transcript", "category_tag": "onr-meeting", "audience_tier": "onr_dev"},
+    ])
+    st, cat, tier, _ = classify_fireflies_meeting("ONM Core Leadership Meeting")
+    assert (st, cat, tier) == ("ec_transcript", "ec-meeting", "ec")
+    st2, cat2, tier2, _ = classify_fireflies_meeting("Spiker+ and Open Neuromorphic: exploring FPGA collaboration")
+    assert (st2, cat2, tier2) == ("meeting_transcript", "onr-meeting", "onr_dev")
+
+    meta_dir = isolated_library_env / "meta"
+    meta_dir.mkdir(parents=True, exist_ok=True)
+    (meta_dir / "entity_glossary.json").write_text('{"known_non_persons": []}', encoding="utf-8")
+    out = isolated_library_env / "clt_agenda.md"
+    receipt = asyncio.run(build_preset_bundle(preset_name="core-leadership:agenda", out_path=str(out), lib=ContextLibrary()))
+    assert receipt["ok"] is True
+    assert receipt["preset"] == "core-leadership:agenda"
+    assert receipt["shareable"] is True

@@ -66,6 +66,7 @@ class Settings(BaseSettings):
     DISCORD_GUILD_ID: int = get_conf("discord.guild_id", 0)
 
     EC_ADMIN_ROLE_IDS: str = ""
+    CORE_LEADERSHIP_ROLE_IDS: str = ""
     CONTEXT_ENGINE_ALLOWED_ROLE_IDS: str = ""
     ONR_DEV_ROLE_IDS: str = ""
     VOLUNTEER_TECHNICAL_ROLE_IDS: str = ""
@@ -166,8 +167,16 @@ _onr_dev_ids = sorted(
     set(_parse_ids(settings.ONR_DEV_ROLE_IDS) + [int(r) for r in _raw_onr_dev_roles if str(r).isdigit()])
 )
 
+_core_leadership_ids = sorted(
+    set(
+        _parse_ids(settings.CORE_LEADERSHIP_ROLE_IDS)
+        + _parse_ids(settings.EC_ADMIN_ROLE_IDS or settings.CONTEXT_ENGINE_ALLOWED_ROLE_IDS)
+    )
+)
+
 OPERATION_ROLES: dict[str, list[int]] = {
-    "ec_admin": _parse_ids(settings.EC_ADMIN_ROLE_IDS or settings.CONTEXT_ENGINE_ALLOWED_ROLE_IDS),
+    "ec_admin": _core_leadership_ids,
+    "core_leadership": _core_leadership_ids,
     "onr_dev": _onr_dev_ids,
     "volunteer_technical": _parse_ids(settings.VOLUNTEER_TECHNICAL_ROLE_IDS),
     "volunteer_content": _parse_ids(settings.VOLUNTEER_CONTENT_ROLE_IDS),
@@ -239,7 +248,9 @@ SOCIAL_VIDEO_MUSIC_CREDIT: str = str(
 
 DEFAULT_LLM_UPGRADE_POLICY: dict[str, dict[str, str]] = {
     "ec_transcript": {"model": "gemini-4-neon", "thinking_level": "medium", "service_tier": "standard"},
+    "core_leadership_transcript": {"model": "gemini-4-neon", "thinking_level": "medium", "service_tier": "standard"},
     "ec": {"model": "gemini-4-neon", "thinking_level": "medium", "service_tier": "standard"},
+    "core_leadership": {"model": "gemini-4-neon", "thinking_level": "medium", "service_tier": "standard"},
     "onr-meeting": {"model": "gemini-4-neon", "thinking_level": "medium", "service_tier": "standard"},
     "onr_dev": {"model": "gemini-4-hydrogen", "thinking_level": "medium", "service_tier": "standard"},
     "volunteer": {"model": "gemini-4-hydrogen", "thinking_level": "medium", "service_tier": "standard"},

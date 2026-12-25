@@ -49,13 +49,13 @@
     "min_transcript_chars": 40,
     "classification_rules": [
       {
-        "pattern": "(?i)\\b(ec\\s*meeting|executive\\s*committee)\\b|^ec$",
+        "pattern": "(?i)\\b(core\\s*leadership|ec\\s*meeting|executive\\s*committee)\\b|^ec$",
         "source_type": "ec_transcript",
         "category_tag": "ec-meeting",
         "audience_tier": "ec"
       },
       {
-        "pattern": "(?i)(chris\\s*marcum|nssp|strathclyde|neurosync|research\\s*program\\s*collab|open\\s*science\\s*research\\s*infra|research\\s*infrastructure|\\branc\\b|\\bmodnef\\b|onr\\s*weekly|clist\\s*&?\\s*pap|sercan)",
+        "pattern": "(?i)(chris\\s*marcum|nssp|strathclyde|neurosync|research\\s*program\\s*collab|open\\s*science\\s*research\\s*infra|research\\s*infrastructure|\\branc\\b|\\bmodnef\\b|onr\\s*weekly|clist\\s*&?\\s*pap|sercan|\\bspiker\\b|polito|politecnico|exploring\\s+fpga\\s+collaboration)",
         "source_type": "meeting_transcript",
         "category_tag": "onr-meeting",
         "audience_tier": "onr_dev"

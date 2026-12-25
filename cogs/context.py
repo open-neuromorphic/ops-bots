@@ -52,7 +52,7 @@ class ContextEngineCog(commands.GroupCog, group_name="onm-context", group_descri
             app_commands.Choice(name="Auto (Max Allowed)", value="auto"),
             app_commands.Choice(name="ONR Dev (Research & Partner Calls)", value="onr_dev"),
             app_commands.Choice(name="Volunteer", value="volunteer"),
-            app_commands.Choice(name="EC Admin (Full Org)", value="ec"),
+            app_commands.Choice(name="Core Leadership Team (Full Org)", value="ec"),
         ],
     )
     @require_any_clearance("ec_admin", "onr_dev", guild_only=False)

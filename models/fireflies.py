@@ -1,6 +1,6 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from typing import Optional, List
-from models.library import AudienceTier
+from models.library import AudienceTier, normalize_audience_tier
 
 
 class FirefliesQuota(BaseModel):
@@ -39,6 +39,13 @@ class FirefliesOverride(BaseModel):
     category_tag: Optional[str] = None
     audience_tier: Optional[AudienceTier] = None
     excluded: Optional[bool] = None
+
+    @field_validator("audience_tier", mode="before")
+    @classmethod
+    def _coerce_audience_tier(cls, v):
+        if v is None:
+            return None
+        return normalize_audience_tier(v)
 
 
 class FirefliesPruneCandidate(BaseModel):

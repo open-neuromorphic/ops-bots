@@ -42,7 +42,7 @@ ALLOWED_PUBLIC_EMAILS = {
 }
 
 PRESETS: dict[str, dict[str, Any]] = {
-    "leadership:agenda": {
+    "core-leadership:agenda": {
         "description": "Core Leadership Team agenda prep (last 45d, shareable, delta + SLA radar).",
         "max_tier": "ec",
         "profile": "compact",
@@ -54,8 +54,32 @@ PRESETS: dict[str, dict[str, Any]] = {
         "intent": "agenda",
         "default_shareable": True,
     },
-    "leadership:strategy": {
+    "core-leadership:strategy": {
         "description": "Full Core Leadership Team strategic archive (shareable).",
+        "max_tier": "ec",
+        "profile": "compact",
+        "discord": "all",
+        "transcripts": "all",
+        "github": "all",
+        "github_mode": "docs",
+        "since": None,
+        "intent": "deep-analysis",
+        "default_shareable": True,
+    },
+    "leadership:agenda": {
+        "description": "Alias for core-leadership:agenda.",
+        "max_tier": "ec",
+        "profile": "compact",
+        "discord": "all",
+        "transcripts": "all",
+        "github": "all",
+        "github_mode": "activity",
+        "since": "45d",
+        "intent": "agenda",
+        "default_shareable": True,
+    },
+    "leadership:strategy": {
+        "description": "Alias for core-leadership:strategy.",
         "max_tier": "ec",
         "profile": "compact",
         "discord": "all",
@@ -102,8 +126,20 @@ PRESETS: dict[str, dict[str, Any]] = {
         "intent": "volunteer-onboarding",
         "default_shareable": True,
     },
+    "full-core-leadership": {
+        "description": "Unredacted internal operator Core Leadership archive (do NOT share externally).",
+        "max_tier": "ec",
+        "profile": "compact",
+        "discord": "all",
+        "transcripts": "all",
+        "github": "all",
+        "github_mode": "docs",
+        "since": None,
+        "intent": "deep-analysis",
+        "default_shareable": False,
+    },
     "full-ec": {
-        "description": "Unredacted internal operator EC archive (do NOT share externally).",
+        "description": "Alias for full-core-leadership.",
         "max_tier": "ec",
         "profile": "compact",
         "discord": "all",
@@ -195,7 +231,8 @@ def compute_share_receipt(
     excluded_uncategorized = sum(
         1 for e in lib.entries.values()
         if not e.excluded and e.category_tag == "uncategorized" and (
-            TIER_RANKS.get(e.audience_tier, TIER_RANKS["ec"]) > max_rank or preset_name not in ("leadership:agenda", "leadership:strategy", "full-ec")
+            TIER_RANKS.get(e.audience_tier, TIER_RANKS["ec"]) > max_rank
+            or preset_name not in ("core-leadership:agenda", "core-leadership:strategy", "full-core-leadership", "leadership:agenda", "leadership:strategy", "full-ec")
         )
     )
 
@@ -350,7 +387,7 @@ def main() -> None:
                "  .venv/bin/python ops/build_library_bundle.py --preset volunteer:curation\n"
                "  .venv/bin/python ops/build_library_bundle.py --preset onr:working-group --format both\n",
     )
-    parser.add_argument("--preset", choices=sorted(PRESETS.keys()), default="leadership:agenda")
+    parser.add_argument("--preset", choices=sorted(PRESETS.keys()), default="core-leadership:agenda")
     parser.add_argument("--since", type=str, default=None, help="Override lookback (e.g., 30d, 2026-10-01, or 'all').")
     parser.add_argument("--format", choices=["md", "xml", "both"], default="md", help="Output format (default: md for NotebookLM/AI Studio).")
     parser.add_argument("--shareable", action=argparse.BooleanOptionalAction, default=None, help="Strip internal operator notes and private emails.")

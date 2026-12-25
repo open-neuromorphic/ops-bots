@@ -138,7 +138,7 @@ def test_v2_prompt_injects_threads_only_for_ec_and_specializes_by_session(isolat
 
     assert "onr-launch" in seen["fireflies:ec"]
     assert "Action Items & Commitments" in seen["fireflies:ec"]
-    assert "Executive Committee (EC)" in seen["fireflies:ec"]
+    assert "Core Leadership Team" in seen["fireflies:ec"]
     assert "onr-launch" not in seen["fireflies:onr"]
     assert "Secret EC launch details" not in seen["fireflies:onr"]
     assert "external partner collaboration call" in seen["fireflies:onr"]
