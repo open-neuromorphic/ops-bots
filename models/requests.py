@@ -1,6 +1,6 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 from typing import Optional, Literal, Dict, Any
-from models.library import AudienceTier
+from models.library import AudienceTier, normalize_audience_tier
 
 ThinkingLevel = Literal["minimal", "low", "medium", "high", "xhigh"]
 ServiceTier = Literal["standard", "flex"]
@@ -14,8 +14,16 @@ class ContextBuildRequest(BaseModel):
     github_mode: str = "both"
     since: Optional[str] = None
     max_tier: AudienceTier = "ec"
+    shareable: bool = False
+    intent: Literal["general", "agenda", "deep-analysis", "volunteer-onboarding", "partner-brief"] = "general"
+    output_format: Literal["xml", "md", "both"] = "xml"
     dry_run: bool = False
     out: Optional[str] = None
+
+    @field_validator("max_tier", mode="before")
+    @classmethod
+    def _coerce_max_tier(cls, v):
+        return normalize_audience_tier(v)
 
 
 class ConversationMessage(BaseModel):
