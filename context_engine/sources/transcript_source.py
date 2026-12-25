@@ -44,11 +44,18 @@ def fetch_transcripts(
         series_slug = escape_xml(entry.category_tag)
         urn_date = escape_xml(entry.date)
         transcript_id = f"transcript:{series_slug}:{urn_date}"
+        src_id_attr = escape_xml(entry.id)
+        title_attr = escape_xml(entry.title)
+        tier_attr = escape_xml(entry.audience_tier)
 
         if use_summary and entry.summary_path and Path(entry.summary_path).exists():
             content = normalize_crlf(Path(entry.summary_path).read_text(encoding="utf-8"))
+            pv_attr = escape_xml(entry.summary_prompt_version or "v1")
             bundle_content.append(
-                f'<transcript id="{transcript_id}">\n  <summary>{cdata_wrap(content)}</summary>\n</transcript>')
+                f'<transcript id="{transcript_id}" source_id="{src_id_attr}" title="{title_attr}" '
+                f'date="{urn_date}" category="{series_slug}" tier="{tier_attr}" prompt_version="{pv_attr}">\n'
+                f'  <summary>{cdata_wrap(content)}</summary>\n</transcript>'
+            )
             file_count += 1
         else:
             file_path = Path(entry.source_path) if entry.source_path else None
@@ -64,7 +71,10 @@ def fetch_transcripts(
 
             if file_path and file_path.exists():
                 content = normalize_crlf(file_path.read_text(encoding="utf-8"))
-                bundle_content.append(f'<transcript id="{transcript_id}">')
+                bundle_content.append(
+                    f'<transcript id="{transcript_id}" source_id="{src_id_attr}" title="{title_attr}" '
+                    f'date="{urn_date}" category="{series_slug}" tier="{tier_attr}" prompt_version="raw">'
+                )
                 bundle_content.append(f'  <raw_transcript>{cdata_wrap(content.strip())}</raw_transcript>')
                 bundle_content.append('</transcript>')
                 file_count += 1

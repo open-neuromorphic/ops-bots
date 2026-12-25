@@ -193,3 +193,174 @@ def test_non_ec_bundles_redact_personal_emails_from_discord_logs(isolated_librar
     assert "member.private@example.com" not in redacted
     assert "[REDACTED EMAIL]" in redacted
     assert "contact@open-neuromorphic.org" in redacted
+
+
+def test_transcript_metadata_and_comma_separated_discord_channels(isolated_library_env):
+    sum_dir = isolated_library_env / "artifacts" / "summaries"
+    sum_dir.mkdir(parents=True, exist_ok=True)
+    tr_sum = sum_dir / "summary_spiker.md"
+    tr_sum.write_text("## Executive Snapshot\nSpiker+ FPGA collaboration call.\n", encoding="utf-8")
+
+    ch_cur = sum_dir / "d_cur.md"
+    ch_cur.write_text("Curation summary", encoding="utf-8")
+    ch_tech = sum_dir / "d_tech.md"
+    ch_tech.write_text("Tech contributors summary", encoding="utf-8")
+    ch_other = sum_dir / "d_other.md"
+    ch_other.write_text("UNRELATED_SOCIAL_CHAT", encoding="utf-8")
+
+    lib = ContextLibrary()
+    with lib.batch():
+        lib.add_or_update(
+            "fireflies:spiker1",
+            title="Spiker+ FPGA Call",
+            date="2026-12-22",
+            source_type="meeting_transcript",
+            category_tag="onr-meeting",
+            summary_path=str(tr_sum),
+            summary_prompt_version="v2",
+            audience_tier="onr_dev",
+        )
+        lib.add_or_update("discord:hardware-software-curation:2026-12", title="Cur", date="2026-12-01", source_type="discord_history", category_tag="hardware-software-curation", summary_path=str(ch_cur), audience_tier="volunteer")
+        lib.add_or_update("discord:tech-contributors:2026-12", title="Tech", date="2026-12-01", source_type="discord_history", category_tag="tech-contributors", summary_path=str(ch_tech), audience_tier="volunteer")
+        lib.add_or_update("discord:social-media:2026-12", title="Soc", date="2026-12-01", source_type="discord_history", category_tag="social-media", summary_path=str(ch_other), audience_tier="volunteer")
+
+    req = ContextBuildRequest(
+        profile="compact",
+        discord="hardware-software-curation,tech-contributors",
+        transcripts="onr-meeting",
+        github="",
+        max_tier="onr_dev",
+        intent="agenda",
+    )
+    with patch("context_engine.builder.search_issues", AsyncMock(return_value=[])):
+        xml_str, _, _ = asyncio.run(build_bundle(req, "@t", lib))
+
+    root = ET.fromstring(xml_str)
+    tr = root.find(".//meeting_transcripts/transcript")
+    assert tr is not None
+    assert tr.attrib["title"] == "Spiker+ FPGA Call"
+    assert tr.attrib["source_id"] == "fireflies:spiker1"
+    assert tr.attrib["prompt_version"] == "v2"
+    assert "Curation summary" in xml_str
+    assert "Tech contributors summary" in xml_str
+    assert "UNRELATED_SOCIAL_CHAT" not in xml_str
+    assert root.find("system_directive") is not None
+    assert root.find("agenda_briefing") is not None
+
+
+def test_shareable_ec_bundle_and_multi_repo_sla_map(isolated_library_env, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from context_engine.builder import _build_active_governance_map, render_markdown_bundle
+    from models.github import GitHubIssue, GitHubUser
+
+    meta_dir = isolated_library_env / "meta"
+    meta_dir.mkdir(parents=True, exist_ok=True)
+    (meta_dir / "entity_glossary.json").write_text(json.dumps({
+        "known_non_persons": ["ONM Bot"],
+        "alice-chair": {
+            "canonical_name": "Alice Chair",
+            "email": "alice.private@example.com",
+            "notes": "CANDID_INTERNAL_NOTE",
+            "role": "Governance Chair",
+        },
+    }), encoding="utf-8")
+    d_dir = isolated_library_env / "sources" / "discord" / "leadership"
+    d_dir.mkdir(parents=True, exist_ok=True)
+    d_log = d_dir / "2026-12.txt"
+    d_log.write_text("Ping alice.private@example.com for details.", encoding="utf-8")
+
+    lib = ContextLibrary()
+    lib.add_or_update(
+        "discord:leadership:2026-12",
+        title="Leadership",
+        date="2026-12-01",
+        source_type="discord_history",
+        category_tag="leadership",
+        source_path=str(d_log),
+        audience_tier="ec",
+    )
+
+    req = ContextBuildRequest(profile="full", discord="all", transcripts="all", github="", max_tier="ec", shareable=True, intent="agenda")
+    with patch("context_engine.builder.search_issues", AsyncMock(return_value=[])):
+        xml_str, _, _ = asyncio.run(build_bundle(req, "@t", lib))
+
+    assert "alice.private@example.com" not in xml_str
+    assert "CANDID_INTERNAL_NOTE" not in xml_str
+    assert "Alice Chair" in xml_str
+
+    md_str = render_markdown_bundle(xml_str)
+    assert "# ONM Context Bundle" in md_str
+    assert "## System Directive & Starter Prompts" in md_str
+    assert "alice.private@example.com" not in md_str
+    assert "CANDID_INTERNAL_NOTE" not in md_str
+
+    monkeypatch.setattr(config, "GITHUB_REPOS", [
+        config.GitHubRepoSource(key="comms", owner="open-neuromorphic", repo="communications", modes=("activity",), audience_tier="public"),
+        config.GitHubRepoSource(key="site", owner="open-neuromorphic", repo="open-neuromorphic.github.io", modes=("activity",), audience_tier="public"),
+    ])
+    now = datetime.now(timezone.utc)
+    fake_items = {
+        "repo:open-neuromorphic/communications is:open": [
+            GitHubIssue(number=172, title="72h policy", state="open", html_url="https://example.com/172", user=GitHubUser(login="neural-loop"), created_at=(now - timedelta(days=4)).isoformat()),
+        ],
+        "repo:open-neuromorphic/open-neuromorphic.github.io is:open": [
+            GitHubIssue(number=537, title="HW entry", state="open", html_url="https://example.com/537", user=GitHubUser(login="neural-loop"), created_at=(now - timedelta(days=10)).isoformat(), pull_request={"url": "https://example.com/pr/537"}),
+        ],
+    }
+
+    async def fake_search(q):
+        return fake_items.get(q, [])
+
+    with patch("context_engine.builder.search_issues", side_effect=fake_search):
+        gov_xml = asyncio.run(_build_active_governance_map("public"))
+
+    assert 'repo="communications"' in gov_xml
+    assert 'sla_status="overdue_72h"' in gov_xml
+    assert 'repo="open-neuromorphic.github.io"' in gov_xml
+    assert 'sla_status="overdue_7d"' in gov_xml
+
+
+def test_build_library_bundle_presets_and_receipt(isolated_library_env):
+    from ops.build_library_bundle import build_preset_bundle
+
+    meta_dir = isolated_library_env / "meta"
+    sum_dir = isolated_library_env / "artifacts" / "summaries"
+    meta_dir.mkdir(parents=True, exist_ok=True)
+    sum_dir.mkdir(parents=True, exist_ok=True)
+    (meta_dir / "entity_glossary.json").write_text(json.dumps({
+        "known_non_persons": ["ONM Bot"],
+        "alice-chair": {"canonical_name": "Alice Chair", "email": "alice@secret.test", "notes": "INTERNAL_ONLY"},
+    }), encoding="utf-8")
+
+    cur_s = sum_dir / "cur.md"
+    cur_s.write_text("Curation discussion summary.", encoding="utf-8")
+    ec_s = sum_dir / "ec.md"
+    ec_s.write_text("EC secret summary.", encoding="utf-8")
+    uncat_s = sum_dir / "uncat.md"
+    uncat_s.write_text("Uncategorized call.", encoding="utf-8")
+
+    lib = ContextLibrary()
+    with lib.batch():
+        lib.add_or_update("discord:hardware-software-curation:2026-12", title="Cur", date="2026-12-20", source_type="discord_history", category_tag="hardware-software-curation", summary_path=str(cur_s), audience_tier="volunteer")
+        lib.add_or_update("ec:2026-12-20", title="Secret EC Meeting", date="2026-12-20", source_type="ec_transcript", category_tag="ec-meeting", summary_path=str(ec_s), audience_tier="ec")
+        lib.add_or_update("fireflies:u1", title="Uncat Call", date="2026-12-20", source_type="meeting_transcript", category_tag="uncategorized", summary_path=str(uncat_s), audience_tier="ec")
+
+    out_vol = isolated_library_env / "vol_curation.md"
+    receipt_vol = asyncio.run(build_preset_bundle(preset_name="volunteer:curation", out_path=str(out_vol), lib=lib))
+    assert receipt_vol["ok"] is True
+    assert receipt_vol["private_email_leaks"] == 0
+    assert receipt_vol["internal_notes_stripped"] is True
+    assert receipt_vol["excluded_higher_tier_count"] == 2
+    vol_text = out_vol.read_text(encoding="utf-8")
+    assert "Curation discussion summary." in vol_text
+    assert "Secret EC Meeting" not in vol_text
+    assert "alice@secret.test" not in vol_text
+
+    out_ag = isolated_library_env / "lead_agenda.md"
+    receipt_ag = asyncio.run(build_preset_bundle(preset_name="leadership:agenda", out_path=str(out_ag), lib=lib))
+    assert receipt_ag["ok"] is True
+    assert receipt_ag["shareable"] is True
+    assert receipt_ag["private_email_leaks"] == 0
+    assert receipt_ag["internal_notes_stripped"] is True
+    assert "Secret EC Meeting" in out_ag.read_text(encoding="utf-8")
+    assert "INTERNAL_ONLY" not in out_ag.read_text(encoding="utf-8")

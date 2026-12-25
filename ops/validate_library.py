@@ -293,7 +293,7 @@ def _validate_bundle_outputs(
     private_emails: set[str],
     errors: list[str],
 ) -> dict[str, Any]:
-    from context_engine.builder import build_bundle
+    from context_engine.builder import build_bundle, render_markdown_bundle
     from context_engine.library_index import ContextLibrary
     from models.requests import ContextBuildRequest
     from services.http import close_session
@@ -323,12 +323,23 @@ def _validate_bundle_outputs(
                     "est_tokens": len(xml_str) // 4,
                     "well_formed_xml": False,
                     "private_email_leaks": 0,
+                    "transcripts_missing_meta": 0,
                     "sections": [],
                 }
                 try:
                     root = ET.fromstring(xml_str)
                     tier_info["well_formed_xml"] = True
                     tier_info["sections"] = [child.tag for child in root]
+                    for req_tag in ("system_directive", "agenda_briefing"):
+                        if req_tag not in tier_info["sections"]:
+                            errors.append(f"Tier '{tier}' bundle missing required section <{req_tag}>")
+                    missing_meta = 0
+                    for tr in root.findall(".//meeting_transcripts/transcript"):
+                        if not (tr.attrib.get("title") or "").strip() or not (tr.attrib.get("source_id") or "").strip():
+                            missing_meta += 1
+                    tier_info["transcripts_missing_meta"] = missing_meta
+                    if missing_meta > 0:
+                        errors.append(f"Tier '{tier}' bundle has {missing_meta} <transcript> tag(s) missing title or source_id")
                 except ET.ParseError as exc:
                     errors.append(f"Bundle XML parse error for tier '{tier}': {exc}")
 
@@ -347,6 +358,42 @@ def _validate_bundle_outputs(
                         if req_tag not in tier_info["sections"]:
                             errors.append(f"EC bundle missing required section <{req_tag}>")
                 tier_results[tier] = tier_info
+
+            # Validate shareable EC export + Markdown rendering
+            share_req = ContextBuildRequest(
+                profile="compact",
+                discord="all",
+                transcripts="all",
+                github="",
+                max_tier="ec",
+                shareable=True,
+                intent="agenda",
+                output_format="xml",
+            )
+            share_xml, _, share_bytes = await build_bundle(share_req, caller_name="validator", lib=lib)
+            share_md = render_markdown_bundle(share_xml)
+            share_root = ET.fromstring(share_xml)
+            gl_node = share_root.find("entity_glossary")
+            gl_text = gl_node.text if gl_node is not None and gl_node.text else ""
+            notes_leaked = '"notes":' in gl_text
+            share_low = (share_xml + "\n" + share_md).lower()
+            share_leaks = sum(1 for em in private_emails if em in share_low)
+            md_ok = "# ONM Context Bundle" in share_md and "## System Directive" in share_md
+            if notes_leaked:
+                errors.append("Shareable EC bundle leaked internal 'notes' inside <entity_glossary>")
+            if share_leaks > 0:
+                errors.append(f"Shareable EC bundle leaked {share_leaks} private email address(es)")
+            if not md_ok:
+                errors.append("Markdown rendering of shareable EC bundle missing required headings")
+            tier_results["ec_shareable"] = {
+                "bytes": share_bytes,
+                "est_tokens": len(share_md) // 4,
+                "well_formed_xml": True,
+                "private_email_leaks": share_leaks,
+                "internal_notes_stripped": not notes_leaked,
+                "markdown_ok": md_ok,
+                "sections": [child.tag for child in share_root],
+            }
         finally:
             await close_session()
         return tier_results

@@ -14,6 +14,9 @@ class ContextBuildRequest(BaseModel):
     github_mode: str = "both"
     since: Optional[str] = None
     max_tier: AudienceTier = "ec"
+    shareable: bool = False
+    intent: Literal["general", "agenda", "deep-analysis", "volunteer-onboarding", "partner-brief"] = "general"
+    output_format: Literal["xml", "md", "both"] = "xml"
     dry_run: bool = False
     out: Optional[str] = None
 
