@@ -56,6 +56,17 @@ async def _build_active_governance_map(max_tier: str = "ec") -> str:
     return "\n".join(xml)
 
 
+_NON_EC_STRIP_GLOSSARY_FIELDS = (
+    "notes",
+    "email",
+    "emails",
+    "phone",
+    "discord_id",
+    "fathom_names",
+    "transcript_aliases",
+)
+
+
 def _get_entity_glossary_xml(max_tier: str = "ec") -> str:
     path = Path(config.META_DIR) / "entity_glossary.json"
     if not path.exists():
@@ -75,13 +86,15 @@ def _get_entity_glossary_xml(max_tier: str = "ec") -> str:
             entry_copy.pop("verification_status", None)
             entry_copy.pop("pending_social_links", None)
             if max_tier != "ec":
-                entry_copy.pop("notes", None)
+                for field in _NON_EC_STRIP_GLOSSARY_FIELDS:
+                    entry_copy.pop(field, None)
             sanitized[k] = entry_copy
-        return f"<entity_glossary>\n<![CDATA[\n{json.dumps(sanitized, indent=2)}\n]]>\n</entity_glossary>"
+        safe_json = json.dumps(sanitized, indent=2).replace("]]>", "]]&gt;")
+        return f"<entity_glossary>\n<![CDATA[\n{safe_json}\n]]>\n</entity_glossary>"
     except json.JSONDecodeError:
         if max_tier != "ec":
             return "<entity_glossary />"
-        return f"<entity_glossary>\n<![CDATA[\n{raw}\n]]>\n</entity_glossary>"
+        return f"<entity_glossary>\n<![CDATA[\n{raw.replace(']]>', ']]&gt;')}\n]]>\n</entity_glossary>"
 
 
 def _get_cross_plane_state_xml() -> str:
@@ -109,6 +122,39 @@ def _get_partner_pipeline_xml(max_tier: str = "ec") -> str:
     return f"<partner_pipeline>\n<![CDATA[\n{safe_raw}\n]]>\n</partner_pipeline>"
 
 
+def _get_threads_ledger_xml(max_tier: str = "ec") -> str:
+    if max_tier != "ec":
+        return ""
+    path = Path(config.META_DIR) / "threads_ledger.json"
+    if not path.exists():
+        return ""
+    raw = path.read_text(encoding="utf-8").strip()
+    if not raw:
+        return ""
+    safe_raw = raw.replace("]]>", "]]&gt;")
+    return f"<threads_ledger>\n<![CDATA[\n{safe_raw}\n]]>\n</threads_ledger>"
+
+
+def _get_gdrive_index_xml(max_tier: str = "ec") -> str:
+    if max_tier != "ec":
+        return ""
+    path = Path(config.META_DIR) / "gdrive_index.json"
+    if not path.exists():
+        return ""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        compact = {
+            "indexed_at": data.get("indexed_at"),
+            "account": data.get("account"),
+            "root_item_count": data.get("root_item_count"),
+            "key_assets": data.get("key_assets") or {},
+        }
+        safe_raw = json.dumps(compact, indent=2).replace("]]>", "]]&gt;")
+        return f"<gdrive_index>\n<![CDATA[\n{safe_raw}\n]]>\n</gdrive_index>"
+    except Exception:
+        return ""
+
+
 def _prune_old_bundles(out_dir: Path, max_tier: str, keep: int = 5) -> int:
     if not out_dir.exists() or keep < 1:
         return 0
@@ -130,7 +176,7 @@ def _read_and_redact_discord(
     content, doc_count = fetch_discord_history(lib, keys, since, profile, max_tier=max_tier)
     if not content.strip():
         return "", 0
-    safe_content, _ = scan_and_redact(content)
+    safe_content, _ = scan_and_redact(content, redact_emails=(max_tier != "ec"))
     return safe_content, doc_count
 
 
@@ -140,7 +186,7 @@ def _read_and_redact_transcripts(
     content, count = fetch_transcripts(lib, tags=tags, since=since, profile=profile, max_tier=max_tier)
     if not content.strip():
         return "", 0
-    safe_content, _ = scan_and_redact(content)
+    safe_content, _ = scan_and_redact(content, redact_emails=(max_tier != "ec"))
     return safe_content, count
 
 
@@ -217,7 +263,7 @@ async def build_bundle(
             args.github, mode=gh_mode, since_dt=since_dt, max_tier=max_tier
         )
         if gh_content.strip():
-            safe_content, _ = await asyncio.to_thread(scan_and_redact, gh_content)
+            safe_content, _ = await asyncio.to_thread(scan_and_redact, gh_content, max_tier != "ec")
             content_chunks.append(safe_content)
             stats.append(f"    <github_repos>{count}</github_repos>")
         if progress_cb:
@@ -246,6 +292,14 @@ async def build_bundle(
     partner_xml = await asyncio.to_thread(_get_partner_pipeline_xml, max_tier)
     if partner_xml:
         doc.append(partner_xml + "\n")
+
+    threads_xml = await asyncio.to_thread(_get_threads_ledger_xml, max_tier)
+    if threads_xml:
+        doc.append(threads_xml + "\n")
+
+    gdrive_xml = await asyncio.to_thread(_get_gdrive_index_xml, max_tier)
+    if gdrive_xml:
+        doc.append(gdrive_xml + "\n")
 
     doc.append("<operational_data>\n")
     doc.extend(content_chunks)

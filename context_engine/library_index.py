@@ -140,11 +140,24 @@ class ContextLibrary:
     def add_or_update(self, entry_id, **kwargs):
         with self._lock:
             self._reload_if_changed()
+            src_candidate = kwargs.get("source_path")
+            if src_candidate and kwargs.get("token_count") is None:
+                try:
+                    if os.path.isfile(src_candidate):
+                        kwargs["token_count"] = max(1, os.path.getsize(src_candidate) // 4)
+                except OSError:
+                    pass
             if entry_id in self.entries:
                 entry = self.entries[entry_id]
                 for k, v in kwargs.items():
                     if hasattr(entry, k):
                         setattr(entry, k, v)
+                if entry.token_count is None and entry.source_path:
+                    try:
+                        if os.path.isfile(entry.source_path):
+                            entry.token_count = max(1, os.path.getsize(entry.source_path) // 4)
+                    except OSError:
+                        pass
                 if "excluded" in kwargs and not kwargs["excluded"]:
                     entry.exclusion_reason = None
             else:

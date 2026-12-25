@@ -1,18 +1,56 @@
 import asyncio
 import json
+import re
 from pathlib import Path
 import logging
 from pydantic import BaseModel, Field
 import config
+from models.meta import atomic_write_text
 from services.llm import route_with_retry, LLMRequest, TaskType
 from context_engine.library_index import ContextLibrary
 from utils.template import render_template
 
 logger = logging.getLogger(__name__)
 
+_CORRUPT_GUIDE_PATTERNS = (
+    re.compile(r"do not include any extra text outside of the json", re.IGNORECASE),
+    re.compile(r"^\s*wait\s*[-—]\s*no!", re.IGNORECASE),
+    re.compile(r"^\s*(?:here is|here's)\s+the\s+json", re.IGNORECASE),
+    re.compile(r"^\s*```json\b", re.IGNORECASE),
+)
+
 
 class GuideResponse(BaseModel):
     guide_context: str = Field(description="The dense, bulleted contextual guide in Markdown format.")
+
+
+def validate_guide_content(text: str) -> tuple[bool, str]:
+    """Validates generated or cached meta/guide_context.md against LLM leakage or malformed output."""
+    if not isinstance(text, str):
+        return False, "guide content is not a string"
+    stripped = text.strip()
+    if not stripped:
+        return False, "guide content is empty"
+    if stripped.startswith("{") and stripped.endswith("}"):
+        return False, "guide content appears to be raw JSON rather than Markdown"
+    for pat in _CORRUPT_GUIDE_PATTERNS:
+        if pat.search(stripped):
+            return False, f"guide content matched LLM meta-leakage pattern ({pat.pattern})"
+    return True, "ok"
+
+
+def _extract_guide_from_response(raw: str) -> str:
+    """Parses GuideResponse JSON strictly (allowing a single fenced JSON block) and validates Markdown output."""
+    candidate = (raw or "").strip()
+    if candidate.startswith("```"):
+        m = re.search(r"```(?:json)?\s*(\{[\s\S]*\})\s*```", candidate)
+        if m:
+            candidate = m.group(1).strip()
+    parsed = GuideResponse.model_validate_json(candidate)
+    ok, reason = validate_guide_content(parsed.guide_context)
+    if not ok:
+        raise ValueError(f"Rejected invalid guide_context output: {reason}")
+    return parsed.guide_context.strip() + "\n"
 
 
 def _get_recent_transcript_entries(lib: ContextLibrary, limit: int = 6):
@@ -25,13 +63,16 @@ def _get_recent_transcript_entries(lib: ContextLibrary, limit: int = 6):
 
 
 def is_guide_stale(lib: ContextLibrary | None = None) -> bool:
-    """True if meta/guide_context.md is missing or older than glossary, ledger, or recent transcripts."""
+    """True if meta/guide_context.md is missing, corrupted, or older than glossary, ledger, or recent transcripts."""
     meta_dir = Path(config.META_DIR)
     guide_path = meta_dir / "guide_context.md"
     if not guide_path.exists() or guide_path.stat().st_size == 0:
         return True
 
     try:
+        ok, _ = validate_guide_content(guide_path.read_text(encoding="utf-8", errors="ignore"))
+        if not ok:
+            return True
         guide_mtime = guide_path.stat().st_mtime
     except OSError:
         return True
@@ -101,19 +142,19 @@ async def build_guide_context(lib: ContextLibrary) -> Path:
         task_type=TaskType.STRONG.value,
         prompt=f"Analyze these recent meeting excerpts and state ledgers to extract the guide:\n\n{sample_text}",
         system=system_prompt,
-        response_schema=GuideResponse.model_json_schema()
+        response_schema=GuideResponse.model_json_schema(),
     )
 
     response = await route_with_retry(req)
 
     try:
-        final_content = GuideResponse.model_validate_json(response.content).guide_context
+        final_content = _extract_guide_from_response(response.content)
     except Exception as e:
-        logger.error(f"Failed to parse GuideResponse JSON: {e}")
-        final_content = response.content
+        logger.error(f"Rejected malformed GuideResponse without overwriting guide_context.md: {e}")
+        raise ValueError(f"Failed to parse/validate GuideResponse: {e}") from e
 
     guide_path = meta_dir / "guide_context.md"
-    await asyncio.to_thread(guide_path.write_text, final_content, encoding="utf-8")
+    await asyncio.to_thread(atomic_write_text, guide_path, final_content)
     return guide_path
 
 

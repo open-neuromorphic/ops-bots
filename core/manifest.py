@@ -31,6 +31,7 @@ BOTS = {
             "ops/discord_inspect.py",
             "ops/sync_cross_plane.py",
             "ops/reconcile_entities.py",
+            "ops/validate_library.py",
             "templates/prompts/guide_generate.j2",
             "templates/prompts/monthly_digest_system.j2",
             "templates/prompts/transcript_summary.j2",

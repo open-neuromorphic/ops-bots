@@ -7,11 +7,26 @@ SECRET_PATTERNS = [
     (r"(?i)(api[_-]?key|secret|token)[\s:=]+['\"]?[a-zA-Z0-9_\-]{20,}['\"]?", "[REDACTED GENERIC SECRET]")
 ]
 
-def scan_and_redact(content: str) -> tuple[str, int]:
+EMAIL_RE = re.compile(r"\b[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}\b")
+ALLOWED_PUBLIC_EMAILS = {
+    "open.neuromorphic@gmail.com",
+    "contact@open-neuromorphic.org",
+}
+
+
+def scan_and_redact(content: str, redact_emails: bool = False) -> tuple[str, int]:
     total_redactions = 0
     for pattern, replacement in SECRET_PATTERNS:
         content, count = re.subn(pattern, replacement, content)
         total_redactions += count
+    if redact_emails:
+        def _repl_email(m: re.Match[str]) -> str:
+            nonlocal total_redactions
+            if m.group(0).lower() in ALLOWED_PUBLIC_EMAILS:
+                return m.group(0)
+            total_redactions += 1
+            return "[REDACTED EMAIL]"
+        content = EMAIL_RE.sub(_repl_email, content)
     return content, total_redactions
 
 def normalize_crlf(content: str) -> str:
