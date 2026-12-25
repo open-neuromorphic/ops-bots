@@ -1,0 +1,29 @@
+Title: {{ video_title }}
+
+{%- if items %}
+🔥 This week's hottest open-access neuromorphic papers{% if window_label %} ({{ window_label }}){% endif %} — voted by the Open Neuromorphic community!
+
+Top {{ items | length }} preprints across spiking neural networks, neuromorphic hardware, and event-based vision:
+{% for item in items %}
+{{ item.rank }}. {{ item.title }}
+   {{ item.authors }}
+   {{ item.url }}{% if item.flame_count > 0 %} · 🔥 {{ item.flame_count }} vote{{ '' if item.flame_count == 1 else 's' }}{% endif %}{% if item.thread_messages > 0 %} · 💬 {{ item.thread_messages }} comment{{ '' if item.thread_messages == 1 else 's' }}{% endif %}
+{% endfor %}
+Vote & discuss next week's papers on Discord: {{ discord_url }}
+• React 🔥 in #{{ feed_channel }} on daily open-access arXiv drops
+• React 💬 on any paper to open a {{ discussion_duration }} discussion thread{% if discussion_channel != feed_channel %} in #{{ discussion_channel }}{% endif %}
+
+#Shorts #NeuromorphicComputing #SpikingNeuralNetworks #OpenScience #AIHardware #EventBasedVision #OpenNeuromorphic
+{%- else %}
+🔬 Open Neuromorphic Weekly Research Roundup{% if window_label %} ({{ window_label }}){% endif %}
+
+No papers made this week's community spotlight yet — help choose next week's Top {{ limit }}!
+
+Join the Open Neuromorphic Discord: {{ discord_url }}
+• React 🔥 in #{{ feed_channel }} on daily open-access arXiv drops
+• React 💬 on any paper to open a {{ discussion_duration }} discussion thread{% if discussion_channel != feed_channel %} in #{{ discussion_channel }}{% endif %}
+
+#Shorts #NeuromorphicComputing #SpikingNeuralNetworks #OpenScience #AIHardware #EventBasedVision #OpenNeuromorphic
+{%- endif %}{% if music_credit %}
+
+{{ music_credit }}{% endif %}

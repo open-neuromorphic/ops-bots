@@ -82,6 +82,7 @@ class EntityEntry(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     canonical_name: str = ""
+    website_slug: Optional[str] = None
     discord_handles: List[str] = Field(default_factory=list)
     fathom_names: List[str] = Field(default_factory=list)
     github_username: Optional[str] = None

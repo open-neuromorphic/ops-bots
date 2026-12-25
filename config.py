@@ -74,6 +74,9 @@ class Settings(BaseSettings):
     DOCUMENT_ID: str | None = None
     LINKEDIN_ACCESS_TOKEN: str | None = None
     LINKEDIN_AUTHOR_URN: str | None = get_conf("social_publishing.linkedin_author_urn", None)
+    BLUESKY_HANDLE: str | None = None
+    BLUESKY_APP_PASSWORD: str | None = None
+    BLUESKY_SERVICE_URL: str = "https://bsky.social"
 
 
 settings = Settings()
@@ -89,7 +92,7 @@ ONR_PROPOSAL_DAYS: int = get_conf("onr_research.proposal_expiration_days", 7)
 ARXIV_CURRENT_QUERY: str = get_conf("onr_research.arxiv_query", 'all:neuromorphic')
 ARXIV_CURRENT_FLAGS: str = get_conf("onr_research.arxiv_flags", "sortBy=submittedDate&sortOrder=descending")
 
-MAX_LOGO_IMAGE_BYTES: int = get_conf("pr_automation.max_logo_bytes", 5_000_000)
+MAX_LOGO_IMAGE_BYTES: int = get_conf("pr_automation.max_logo_bytes", 5000000)
 ALLOWED_LOGO_CONTENT_TYPES: str = get_conf("pr_automation.allowed_logo_types", "image/png,image/jpeg,image/gif,image/webp")
 IMAGE_FETCH_TIMEOUT_SECONDS: int = get_conf("pr_automation.image_fetch_timeout_seconds", 20)
 ALLOWED_LOGO_CONTENT_TYPES_SET: set[str] = {t.strip() for t in ALLOWED_LOGO_CONTENT_TYPES.split(",") if t.strip()}
@@ -102,6 +105,15 @@ DRIVE_TOKEN_FILE: str = str(SECRETS_DIR / "token.json")
 CALENDAR_SCOPES: list[str] = ["https://www.googleapis.com/auth/calendar.events"]
 CALENDAR_TOKEN_FILE: str = str(SECRETS_DIR / "token_calendar.json")
 CALENDAR_ID: str = get_conf("google.calendar_id", "primary")
+
+YOUTUBE_SCOPES: list[str] = [
+    "https://www.googleapis.com/auth/youtube.upload",
+    "https://www.googleapis.com/auth/youtube.readonly",
+    "https://www.googleapis.com/auth/youtube.force-ssl",
+]
+YOUTUBE_TOKEN_FILE: str = str(SECRETS_DIR / "token_youtube.json")
+YOUTUBE_PRIVACY_STATUS: str = str(get_conf("social_publishing.youtube_privacy_status", "public"))
+YOUTUBE_CATEGORY_ID: str = str(get_conf("social_publishing.youtube_category_id", "28"))
 
 FATHOM_BASE_URL: str = "https://api.fathom.ai/external/v1"
 FATHOM_EXCLUDED_RECORDING_IDS: list[str] = []
@@ -201,12 +213,43 @@ _raw_social_channel: int | str = get_conf(
     get_conf("social_publishing.social_media_channel", "social-media"),
 )
 SOCIAL_MEDIA_CHANNEL: int | str = _resolve_channel_ref(_raw_social_channel)
+SOCIAL_VIDEO_PLATFORMS: list[str] = list(
+    get_conf("social_publishing.platforms", ["linkedin", "youtube", "bluesky"])
+)
 LINKEDIN_ACCESS_TOKEN: str | None = settings.LINKEDIN_ACCESS_TOKEN
 LINKEDIN_AUTHOR_URN: str | None = settings.LINKEDIN_AUTHOR_URN
 LINKEDIN_API_VERSION: str = str(get_conf("social_publishing.linkedin_api_version", "202611"))
+BLUESKY_HANDLE: str | None = settings.BLUESKY_HANDLE
+BLUESKY_APP_PASSWORD: str | None = settings.BLUESKY_APP_PASSWORD
+BLUESKY_SERVICE_URL: str = (settings.BLUESKY_SERVICE_URL or "https://bsky.social").rstrip("/")
 DISCORD_INVITE_URL: str = str(
     get_conf("social_publishing.discord_invite_url", "https://discord.gg/Xr5jzTQSpC")
 )
 SOCIAL_VIDEO_FPS: int = int(get_conf("social_publishing.video_fps", 30))
 SOCIAL_VIDEO_TRANSITION: str = str(get_conf("social_publishing.video_transition", "smoothleft"))
 SOCIAL_VIDEO_XFADE_SECONDS: float = float(get_conf("social_publishing.video_xfade_seconds", 0.50))
+SOCIAL_VIDEO_AUDIO_PATH: str | None = get_conf("social_publishing.video_audio_path", None)
+SOCIAL_VIDEO_AUDIO_VOLUME: float = float(get_conf("social_publishing.video_audio_volume", 0.55))
+SOCIAL_VIDEO_MUSIC_CREDIT: str = str(
+    get_conf(
+        "social_publishing.video_music_credit",
+        '🎵 Music: "Inspiring Optimistic 80s Synth Pop" by Osynthw — https://pixabay.com/music/synthwave-inspiring-optimistic-80s-synth-pop-345070/',
+    )
+)
+
+DEFAULT_LLM_UPGRADE_POLICY: dict[str, dict[str, str]] = {
+    "ec_transcript": {"model": "gemini-4-neon", "thinking_level": "medium", "service_tier": "standard"},
+    "ec": {"model": "gemini-4-neon", "thinking_level": "medium", "service_tier": "standard"},
+    "onr-meeting": {"model": "gemini-4-neon", "thinking_level": "medium", "service_tier": "standard"},
+    "onr_dev": {"model": "gemini-4-hydrogen", "thinking_level": "medium", "service_tier": "standard"},
+    "volunteer": {"model": "gemini-4-hydrogen", "thinking_level": "medium", "service_tier": "standard"},
+    "public": {"model": "gemini-4-hydrogen", "thinking_level": "low", "service_tier": "standard"},
+}
+LLM_UPGRADE_MONTHLY_BUDGET_USD: float = float(get_conf("llm_upgrades.monthly_budget_usd", 6.0))
+LLM_UPGRADE_DEFAULT_SERVICE_TIER: str = str(get_conf("llm_upgrades.default_service_tier", "standard"))
+LLM_UPGRADE_POLICY: dict[str, dict[str, str]] = get_conf("llm_upgrades.policy", DEFAULT_LLM_UPGRADE_POLICY)
+LLM_UPGRADE_SKIP_CATEGORIES: list[str] = list(
+    get_conf("llm_upgrades.skip_categories", ["event-coordination", "social-media"])
+)
+LIBRARY_DASHBOARD_HOST: str = str(get_conf("dashboard.host", "127.0.0.1"))
+LIBRARY_DASHBOARD_PORT: int = int(get_conf("dashboard.port", 8765))

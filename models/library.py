@@ -28,5 +28,13 @@ class LibraryEntry(BaseModel):
     summary_source_hash: Optional[str] = None
     summary_date: Optional[str] = None
     summary_model: Optional[str] = None
+    summary_model_id: Optional[str] = None
+    summary_thinking_level: Optional[str] = None
+    summary_service_tier: Optional[str] = None
+    summary_prompt_version: Optional[str] = None
+    summary_input_tokens: Optional[int] = None
+    summary_output_tokens: Optional[int] = None
+    summary_cost_usd: Optional[float] = None
+    summary_history_count: int = 0
     audience_tier: AudienceTier = "ec"
     confidentiality_note: Optional[str] = None

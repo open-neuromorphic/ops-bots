@@ -38,21 +38,25 @@ def _check_tcp_connectivity(host: str = "generativelanguage.googleapis.com", por
             print(f"  ⚠️  {label} failed ({ms:.0f} ms): {e}", flush=True)
 
 
-async def _probe_model(model: str, thinking: str, timeout_s: float) -> bool:
+async def _probe_model(model: str, thinking: str, timeout_s: float, service_tier: str = "standard") -> bool:
     req = LLMRequest(
         task_type="strong",
         prompt="Reply with the single word OK.",
+        model_override=model,
         thinking_level=thinking,
+        service_tier=service_tier,
+        usage_tag="cli_probe",
         timeout_seconds=timeout_s,
     )
     resolved = resolve_thinking_level(model, thinking, "strong")
-    print(f"  -> Probing {model:25s} (thinking={resolved:7s}, timeout={timeout_s:.0f}s)...", end=" ", flush=True)
+    print(f"  -> Probing {model:22s} (thinking={resolved:6s}, tier={service_tier:8s}, timeout={timeout_s:.0f}s)...", end=" ", flush=True)
     t0 = time.monotonic()
     try:
         resp = await _call_gemini(req, model_override=model)
         dt = time.monotonic() - t0
         print(
-            f"✅ {dt:5.2f}s | in={resp.input_tokens} out={resp.output_tokens} | reply={resp.content.strip()[:40]!r}",
+            f"✅ {dt:5.2f}s | tier={resp.service_tier} | in={resp.input_tokens} out={resp.output_tokens} "
+            f"(${resp.estimated_cost_usd:.5f}) | reply={resp.content.strip()[:40]!r}",
             flush=True,
         )
         return True
@@ -90,14 +94,22 @@ async def _run(args) -> None:
         print("\n=== DIRECT GEMINI MODEL PROBES ===", flush=True)
         clear_model_cooldowns()
         results = []
-        results.append(await _probe_model("gemini-4-hydrogen", "low", args.timeout))
-        results.append(await _probe_model("gemini-4-hydrogen", "high", args.timeout))
-        results.append(await _probe_model("gemini-4-hydrogen", "xhigh", args.timeout))
-        results.append(await _probe_model("gemini-3.8-flash", "high", args.fallback_timeout))
-        results.append(await _probe_model("gemini-3.6-flash", "high", args.timeout))
-        if args.all:
-            results.append(await _probe_model("gemini-3.5-flash-lite", "high", args.timeout))
-            results.append(await _probe_model("gemini-3.5-flash-lite", "minimal", args.timeout))
+        if args.upgrades:
+            results.append(await _probe_model("gemini-4-hydrogen", "low", args.timeout, "standard"))
+            results.append(await _probe_model("gemini-4-hydrogen", "low", args.timeout, "flex"))
+            results.append(await _probe_model("gemini-4-neon", "low", args.timeout, "standard"))
+            results.append(await _probe_model("gemini-4-neon", "low", args.timeout, "flex"))
+        else:
+            results.append(await _probe_model("gemini-4-hydrogen", "low", args.timeout))
+            results.append(await _probe_model("gemini-4-hydrogen", "high", args.timeout))
+            results.append(await _probe_model("gemini-4-hydrogen", "xhigh", args.timeout))
+            results.append(await _probe_model("gemini-4-neon", "low", args.timeout, "standard"))
+            results.append(await _probe_model("gemini-4-neon", "low", args.timeout, "flex"))
+            results.append(await _probe_model("gemini-3.8-flash", "high", args.fallback_timeout))
+            results.append(await _probe_model("gemini-3.6-flash", "high", args.timeout))
+            if args.all:
+                results.append(await _probe_model("gemini-3.5-flash-lite", "high", args.timeout))
+                results.append(await _probe_model("gemini-3.5-flash-lite", "minimal", args.timeout))
 
         if args.route:
             print("\n=== END-TO-END route_with_retry TEST ===", flush=True)
@@ -113,7 +125,8 @@ async def _run(args) -> None:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Smoke-test GEMINI_API_KEY against primary and fallback models.")
+    parser = argparse.ArgumentParser(description="Smoke-test GEMINI_API_KEY against primary, Neon, Flex, and fallback models.")
+    parser.add_argument("--upgrades", action="store_true", help="Quickly test Hydrogen/Neon on Standard & Flex tiers.")
     parser.add_argument("--all", action="store_true", help="Also probe LLM_FAST_MODEL levels.")
     parser.add_argument("--route", action="store_true", help="Test route_with_retry end-to-end (including automatic fallback).")
     parser.add_argument("--timeout", type=float, default=30.0, help="Per-probe HTTP timeout in seconds (default: 30).")

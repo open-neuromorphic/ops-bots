@@ -12,14 +12,15 @@ def get_credentials(token_file: str, scopes: List[str], allow_interactive: bool 
     """Gets valid user credentials from storage or runs interactive OAuth if permitted."""
     creds = None
     if os.path.exists(token_file):
-        creds = Credentials.from_authorized_user_file(token_file, scopes)
+        creds = Credentials.from_authorized_user_file(token_file)
 
-    if not creds or not creds.valid:
-        if creds and creds.expired and creds.refresh_token:
+    needs_reauth = not creds or (allow_interactive and not creds.has_scopes(scopes))
+    if needs_reauth or not creds.valid:
+        if creds and creds.expired and creds.refresh_token and not needs_reauth:
             creds.refresh(Request())
         elif allow_interactive:
             flow = InstalledAppFlow.from_client_secrets_file(config.CREDENTIALS_FILE, scopes)
-            creds = flow.run_local_server(port=0)
+            creds = flow.run_local_server(port=0, access_type="offline", prompt="consent")
         else:
             raise RuntimeError(
                 f"Google credentials missing or expired at '{token_file}'. "

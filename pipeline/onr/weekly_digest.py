@@ -11,7 +11,7 @@ from models.onr import WeeklyTopPaperItem, WeeklyTopPapersExport, WeeklyWindow
 from models.social import PlatformPublishState, WeeklyVideoEdition
 from pipeline.onr.handoff import determine_tier
 from pipeline.onr.orchestrator import onr_papers_store, onr_stats_store, resolve_discussion_channel
-from services.arxiv import clean_latex, format_license_uri
+from services.arxiv import clean_latex, format_license_uri, is_permissive_open_license
 from services.state_store import TypedStateStore
 from utils.discord_utils import resolve_text_channel
 
@@ -126,6 +126,7 @@ async def build_weekly_top_papers_export(
     start_utc: datetime | None = None,
     end_utc: datetime | None = None,
     exclude_arxiv_ids: set[str] | None = None,
+    permissive_only: bool = True,
     now: datetime | None = None,
 ) -> WeeklyTopPapersExport:
     ref = now.astimezone(timezone.utc) if now else datetime.now(timezone.utc)
@@ -174,6 +175,8 @@ async def build_weekly_top_papers_export(
         paper = await onr_papers_store.get_async(state.arxiv_id)
         if not paper:
             continue
+        if permissive_only and not is_permissive_open_license(paper.license):
+            continue
 
         flame_count = await _fetch_live_flame_count(channel, state.message_id, state.thumbs_up) if channel else state.thumbs_up
 
@@ -217,7 +220,7 @@ async def build_weekly_top_papers_export(
     ranked = rank_weekly_items(candidates, limit=limit)
 
     return WeeklyTopPapersExport(
-        note="Weekly ONR papers export. Flame counts exclude bot placeholder reactions.",
+        note="Weekly ONR permissive open-access papers export (excludes NC/ND). Flame counts exclude bot placeholder reactions.",
         generated_at=ref.isoformat(),
         window=WeeklyWindow(
             days=days,
@@ -271,6 +274,7 @@ async def ensure_tuesday_video_edition(
         start_utc=start_utc,
         end_utc=end_utc,
         exclude_arxiv_ids=previously_featured,
+        permissive_only=True,
         now=ref,
     )
 
@@ -280,13 +284,14 @@ async def ensure_tuesday_video_edition(
 
     featured_ids = [item.arxiv_id for item in export.items]
     if featured_ids:
+        target_platforms = list(dict.fromkeys(config.SOCIAL_VIDEO_PLATFORMS)) or ["linkedin"]
         edition = WeeklyVideoEdition(
             edition_id=edition_id,
             created_at=ref.isoformat(),
             overall_status="data_ready",
             top5_export_path=str(export_path),
             featured_arxiv_ids=featured_ids,
-            platforms={"linkedin": PlatformPublishState(status="pending_render")},
+            platforms={plat: PlatformPublishState(status="pending_render") for plat in target_platforms},
         )
     else:
         edition = WeeklyVideoEdition(

@@ -32,7 +32,7 @@ async def fetch_and_filter_new_papers(
                 continue
 
             logger.info(f"Paper {arxiv_id} found in cache. Skipping scrape.")
-            if paper.is_open_license:
+            if paper.is_open_license and verify_open_license(paper.license):
                 valid_papers.append(paper)
             continue
 
