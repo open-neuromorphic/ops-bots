@@ -50,6 +50,7 @@ BOTS = {
         ],
         dependencies=[
             "pipeline/pr_automation/",
+            "pipeline/mission_board/",
             "pipeline/video/",
             "templates/prompts/pr_generate.j2",
             "templates/social/"

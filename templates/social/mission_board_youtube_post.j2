@@ -1,0 +1,28 @@
+Title: {{ video_title }}
+
+{%- if items %}
+⚡ Active Work Across the Neuromorphic Ecosystem{% if date_label %} ({{ date_label }}){% endif %} — ONM Collaboration Network Spotlight!
+
+A weekly pulse of active open issues across Open Neuromorphic Collaboration Network partners and community projects. {% if has_starter_issues %}Looking for a starter task? Look for the 🌟 `Good First Issue` and 🤝 `Help Wanted` highlights below!{% else %}Looking for a beginner-friendly starter task? Browse `good first issue` and `help wanted` tags on our Mission Board!{% endif %}
+{% for item in items %}
+{{ item.rank }}. [{{ item.project_name }}] {{ item.title }}{% if item.badge_suffix %} ({{ item.badge_suffix }}){% endif %}
+   {{ item.url }}
+{% endfor %}
+Explore the Mission Board: {{ mission_board_url }}
+Join our Discord: {{ discord_url }}
+
+Want to highlight your neuromorphic project? Join the ONM Collaboration Network (https://open-neuromorphic.org/supporters/) and tag starter tasks `good first issue` or `help wanted`!
+
+#Shorts #OpenSource #NeuromorphicComputing #SpikingNeuralNetworks #CollaborationNetwork #HelpWanted #OpenNeuromorphic
+{%- else %}
+⚡ Open Neuromorphic Ecosystem Pulse{% if date_label %} ({{ date_label }}){% endif %}
+
+Follow active open-source projects across the ONM Collaboration Network:
+{{ mission_board_url }}
+
+Join our Discord: {{ discord_url }}
+
+#Shorts #OpenSource #NeuromorphicComputing #SpikingNeuralNetworks #CollaborationNetwork #HelpWanted #OpenNeuromorphic
+{%- endif %}{% if music_credit %}
+
+{{ music_credit }}{% endif %}

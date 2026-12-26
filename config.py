@@ -238,6 +238,9 @@ SOCIAL_VIDEO_FPS: int = int(get_conf("social_publishing.video_fps", 30))
 SOCIAL_VIDEO_TRANSITION: str = str(get_conf("social_publishing.video_transition", "smoothleft"))
 SOCIAL_VIDEO_XFADE_SECONDS: float = float(get_conf("social_publishing.video_xfade_seconds", 0.50))
 SOCIAL_VIDEO_AUDIO_PATH: str | None = get_conf("social_publishing.video_audio_path", None)
+MISSION_BOARD_VIDEO_AUDIO_PATH: str | None = get_conf(
+    "social_publishing.mission_board_video_audio_path", None
+)
 SOCIAL_VIDEO_AUDIO_VOLUME: float = float(get_conf("social_publishing.video_audio_volume", 0.55))
 SOCIAL_VIDEO_MUSIC_CREDIT: str = str(
     get_conf(
@@ -245,6 +248,20 @@ SOCIAL_VIDEO_MUSIC_CREDIT: str = str(
         '🎵 Music: "Inspiring Optimistic 80s Synth Pop" by Osynthw — https://pixabay.com/music/synthwave-inspiring-optimistic-80s-synth-pop-345070/',
     )
 )
+MISSION_BOARD_URL: str = str(
+    get_conf(
+        "social_publishing.mission_board_url",
+        "https://open-neuromorphic.org/getting-involved/solving-neuromorphic-computings-key-challenges/",
+    )
+)
+MISSION_BOARD_SCHEDULE_WEEKDAY: int = int(get_conf("social_publishing.mission_board_weekday", 3))
+MISSION_BOARD_SCHEDULE_TIME: str = str(get_conf("social_publishing.mission_board_time", "05:00"))
+MISSION_BOARD_SCHEDULE_TIMEZONE: str = str(
+    get_conf("social_publishing.mission_board_timezone", ONR_POLL_TIMEZONE)
+)
+MISSION_BOARD_COOLDOWN_WEEKS: int = int(get_conf("social_publishing.mission_board_cooldown_weeks", 8))
+MISSION_BOARD_NEW_ISSUE_DAYS: int = int(get_conf("social_publishing.mission_board_new_issue_days", 14))
+MISSION_BOARD_WEBSITE_DIR: str | None = get_conf("social_publishing.mission_board_website_dir", None)
 
 DEFAULT_LLM_UPGRADE_POLICY: dict[str, dict[str, str]] = {
     "ec_transcript": {"model": "gemini-4-neon", "thinking_level": "medium", "service_tier": "standard"},

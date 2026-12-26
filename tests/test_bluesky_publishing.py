@@ -72,7 +72,7 @@ def test_bluesky_format_and_thread_captions_obey_300_char_limit():
     assert "bluesky" in FORMATS
     tpl = get_format("bluesky")
     assert (tpl.WIDTH, tpl.HEIGHT) == (1080, 1350)
-    assert renderer.compute_total_duration([5.5] + [7.0] * 5 + [5.5], xfade_s=0.50) == pytest.approx(43.0)
+    assert renderer.compute_total_duration([6.5] + [8.0] * 5 + [6.5], xfade_s=0.50) == pytest.approx(50.0)
 
     export = _sample_export()
     slides = tpl.build_slides(export.model_dump(), load_theme(), discord_url="https://discord.gg/Xr5jzTQSpC")

@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import logging
 import re
-from datetime import datetime, timezone
+from datetime import datetime, time as dt_time, timezone
 from pathlib import Path
 from weakref import WeakKeyDictionary
+from zoneinfo import ZoneInfo
 
 import discord
 from discord import app_commands
@@ -14,21 +16,33 @@ from discord.ext import commands, tasks
 
 import config
 from models.onr import WeeklyTopPapersExport
-from models.social import PlatformPublishState, VideoRenderResult, WeeklyVideoEdition, compute_overall_status
+from models.social import (
+    PlatformPublishState,
+    VideoRenderResult,
+    WeeklyMissionBoardExport,
+    WeeklyVideoEdition,
+    compute_overall_status,
+)
+from pipeline.mission_board.weekly_digest import (
+    ensure_weekly_mission_board_edition,
+    get_mission_board_edition_bounds,
+)
 from pipeline.video.caption import (
     BLUESKY_THREAD_MAX_CHARS,
     LINKEDIN_MAX_CHARS,
     YOUTUBE_MAX_CHARS,
     build_caption_for_platform,
-    build_youtube_vote_comment,
+    build_youtube_comment_for_export,
 )
 from pipeline.video.formats import FORMATS
-from pipeline.video.renderer import render_video_edition_async
+from pipeline.video.renderer import render_video_edition_async, resolve_music_credit
 from pipeline.video.slides_common import fmt_window
 from services.bluesky import is_bluesky_configured, parse_bluesky_thread, publish_bluesky_video_thread
 from services.linkedin import is_linkedin_configured, publish_linkedin_video
 from services.state_store import TypedStateStore
 from services.youtube import (
+    DEFAULT_SHORTS_TAGS,
+    MISSION_BOARD_SHORTS_TAGS,
     apply_youtube_short_thumbnail,
     is_youtube_configured,
     parse_youtube_caption,
@@ -105,8 +119,34 @@ def _resolve_slide1_thumbnail(pstate: PlatformPublishState, platform: str) -> Pa
     return None
 
 
-def _build_video_alt_text(edition: WeeklyVideoEdition, export: WeeklyTopPapersExport | None) -> str:
-    if export and export.items:
+def _is_mission_board(edition: WeeklyVideoEdition | None) -> bool:
+    return bool(edition and edition.series == "mission_board")
+
+
+def _series_label(edition: WeeklyVideoEdition | None) -> str:
+    return "Mission Board" if _is_mission_board(edition) else "ONR"
+
+
+def _fmt_mission_board_date(export: WeeklyMissionBoardExport | None) -> str:
+    if not export:
+        return ""
+    ts = export.window.end_utc or export.generated_at
+    try:
+        dt = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+        return f"{dt:%b} {dt.day}, {dt:%Y}"
+    except (ValueError, TypeError):
+        return ""
+
+
+def _build_video_alt_text(
+    edition: WeeklyVideoEdition, export: WeeklyTopPapersExport | WeeklyMissionBoardExport | None
+) -> str:
+    if _is_mission_board(edition):
+        if isinstance(export, WeeklyMissionBoardExport) and export.items:
+            labels = "; ".join(f"#{it.rank} [{it.project_name}] {it.title}" for it in export.items[:5])
+            return f"Open Neuromorphic Mission Board Featured Issues ({edition.edition_id}): {labels}"[:1000]
+        return f"Open Neuromorphic Mission Board Featured Issues video ({edition.edition_id})"
+    if isinstance(export, WeeklyTopPapersExport) and export.items:
         titles = "; ".join(f"#{it.rank} {it.title}" for it in export.items[:5])
         return f"Open Neuromorphic Weekly Top {len(export.items)} open-access neuromorphic papers ({edition.edition_id}): {titles}"[:1000]
     return f"Open Neuromorphic Weekly Top Papers video ({edition.edition_id})"
@@ -134,14 +174,28 @@ def _resolve_max_upload_bytes(channel: discord.abc.GuildChannel | None) -> int:
     return MAX_DISCORD_VIDEO_BYTES
 
 
-def _load_export_sync(path: Path) -> WeeklyTopPapersExport:
-    return WeeklyTopPapersExport.model_validate_json(path.read_text(encoding="utf-8"))
+def _load_export_sync(
+    path: Path, series: str | None = None
+) -> WeeklyTopPapersExport | WeeklyMissionBoardExport:
+    raw_text = path.read_text(encoding="utf-8")
+    if series == "mission_board":
+        return WeeklyMissionBoardExport.model_validate_json(raw_text)
+    if series is None:
+        try:
+            payload = json.loads(raw_text)
+            if isinstance(payload, dict) and payload.get("series") == "mission_board":
+                return WeeklyMissionBoardExport.model_validate(payload)
+        except json.JSONDecodeError:
+            pass
+    return WeeklyTopPapersExport.model_validate_json(raw_text)
 
 
-async def _load_export_optional(edition: WeeklyVideoEdition) -> WeeklyTopPapersExport | None:
+async def _load_export_optional(
+    edition: WeeklyVideoEdition,
+) -> WeeklyTopPapersExport | WeeklyMissionBoardExport | None:
     exp_p = Path(edition.top5_export_path)
     if await asyncio.to_thread(exp_p.is_file):
-        return await asyncio.to_thread(_load_export_sync, exp_p)
+        return await asyncio.to_thread(_load_export_sync, exp_p, edition.series)
     return None
 
 
@@ -158,14 +212,25 @@ def _audio_status_note(result: VideoRenderResult, prefix: str | None = None) -> 
 def _build_starter_content(
     edition: WeeklyVideoEdition,
     platform: str,
-    export: WeeklyTopPapersExport | None = None,
+    export: WeeklyTopPapersExport | WeeklyMissionBoardExport | None = None,
     actor_mention: str | None = None,
 ) -> str:
     pstate = edition.platforms.get(platform) or PlatformPublishState()
-    win_str = fmt_window(export.model_dump()) if export else ""
+    if isinstance(export, WeeklyMissionBoardExport):
+        win_str = _fmt_mission_board_date(export)
+    elif isinstance(export, WeeklyTopPapersExport):
+        win_str = fmt_window(export.model_dump())
+    else:
+        win_str = ""
     win_part = f" ({win_str})" if win_str else ""
-    paper_count = len(edition.featured_arxiv_ids)
-    header = f"🎬 **Weekly ONR Video — `{edition.edition_id}`** ({_platform_display(platform)}{win_part})"
+    if _is_mission_board(edition):
+        item_count = len(edition.featured_item_ids)
+        count_label = f"{item_count} issue(s)"
+        header = f"🛠️ **Weekly Mission Board Video — `{edition.edition_id}`** ({_platform_display(platform)}{win_part})"
+    else:
+        item_count = len(edition.featured_arxiv_ids)
+        count_label = f"{item_count} paper(s)"
+        header = f"🎬 **Weekly ONR Video — `{edition.edition_id}`** ({_platform_display(platform)}{win_part})"
 
     if pstate.status == "published":
         who = f" by {actor_mention}" if actor_mention else ""
@@ -177,7 +242,7 @@ def _build_starter_content(
     action_hint = "approve & publish" if _is_api_publish_ready(platform) else "mark posted"
     return (
         f"{header}\n"
-        f"Status: `{pstate.status}` · {paper_count} paper(s) · Open thread to preview video, edit caption, or {action_hint}."
+        f"Status: `{pstate.status}` · {count_label} · Open thread to preview video, edit caption, or {action_hint}."
     )
 
 
@@ -208,7 +273,7 @@ async def _update_starter_message(
     guild: discord.Guild | None,
     edition: WeeklyVideoEdition,
     platform: str,
-    export: WeeklyTopPapersExport | None = None,
+    export: WeeklyTopPapersExport | WeeklyMissionBoardExport | None = None,
     actor_mention: str | None = None,
     fallback_channel: discord.TextChannel | None = None,
 ) -> None:
@@ -237,7 +302,7 @@ async def render_edition_platform(
     edition_id: str,
     platform: str = "linkedin",
     keep_existing_caption: bool = False,
-) -> tuple[WeeklyVideoEdition, VideoRenderResult, WeeklyTopPapersExport]:
+) -> tuple[WeeklyVideoEdition, VideoRenderResult, WeeklyTopPapersExport | WeeklyMissionBoardExport]:
     if platform not in FORMATS:
         raise ValueError(f"Unsupported video platform `{platform}`.")
     edition = await social_editions_store.get_async(edition_id)
@@ -246,9 +311,9 @@ async def render_edition_platform(
 
     export_path = Path(edition.top5_export_path)
     if not await asyncio.to_thread(export_path.is_file):
-        raise FileNotFoundError(f"Top-5 export JSON not found at `{export_path}`.")
+        raise FileNotFoundError(f"Export JSON not found at `{export_path}`.")
 
-    export = await asyncio.to_thread(_load_export_sync, export_path)
+    export = await asyncio.to_thread(_load_export_sync, export_path, edition.series)
     out_dir = Path(config.SOCIAL_VIDEOS_DIR) / edition_id
     out_mp4 = out_dir / f"{edition_id}_{platform}.mp4"
     stills_dir = out_dir / f"stills_{platform}"
@@ -258,13 +323,20 @@ async def render_edition_platform(
         out_mp4=out_mp4,
         stills_dir=stills_dir,
         target=platform,
+        series=edition.series,
+        audio_seed=edition_id,
     )
 
     prev = edition.platforms.get(platform)
     if keep_existing_caption and prev and prev.caption_text:
         caption = prev.caption_text
     else:
-        caption = build_caption_for_platform(platform, export)
+        music_credit = (
+            resolve_music_credit(result.audio_track, series=edition.series)
+            if result.audio_track
+            else ""
+        )
+        caption = build_caption_for_platform(platform, export, music_credit=music_credit)
 
     now_iso = datetime.now(timezone.utc).isoformat()
     edition.platforms[platform] = PlatformPublishState(
@@ -286,7 +358,7 @@ async def render_edition_platform(
 def build_review_embed(
     edition: WeeklyVideoEdition,
     platform: str,
-    export: WeeklyTopPapersExport | None = None,
+    export: WeeklyTopPapersExport | WeeklyMissionBoardExport | None = None,
     status_note: str | None = None,
 ) -> discord.Embed:
     pstate = edition.platforms.get(platform) or PlatformPublishState()
@@ -297,15 +369,27 @@ def build_review_embed(
         "rejected": discord.Color.dark_grey(),
         "failed": discord.Color.red(),
     }
+    if _is_mission_board(edition):
+        title_str = f"🛠️ Mission Board Weekly Video Review — {edition.edition_id} ({_platform_display(platform)})"
+    else:
+        title_str = f"🎬 ONR Weekly Video Review — {edition.edition_id} ({_platform_display(platform)})"
     embed = discord.Embed(
-        title=f"🎬 ONR Weekly Video Review — {edition.edition_id} ({_platform_display(platform)})",
+        title=title_str,
         color=color_map.get(pstate.status, discord.Color.blurple()),
     )
 
-    win_str = fmt_window(export.model_dump()) if export else ""
+    if isinstance(export, WeeklyMissionBoardExport):
+        win_str = _fmt_mission_board_date(export)
+        win_label = "Snapshot Date"
+    elif isinstance(export, WeeklyTopPapersExport):
+        win_str = fmt_window(export.model_dump())
+        win_label = "Cohort Window"
+    else:
+        win_str = ""
+        win_label = "Cohort Window"
     meta_lines = [f"**Status:** `{pstate.status}`"]
     if win_str:
-        meta_lines.append(f"**Cohort Window:** {win_str}")
+        meta_lines.append(f"**{win_label}:** {win_str}")
     if pstate.rendered_mp4_path:
         mp4 = Path(pstate.rendered_mp4_path)
         size_mb = (mp4.stat().st_size / (1024 * 1024)) if mp4.is_file() else 0.0
@@ -339,7 +423,7 @@ def build_review_embed(
 
 class SocialReviewButton(
     discord.ui.DynamicItem[discord.ui.Button],
-    template=r"sp:(?P<act>approve|edit|rerender|reject):(?P<ed>[0-9-]+):(?P<plat>[a-z0-9_]+)",
+    template=r"sp:(?P<act>approve|edit|rerender|reject):(?P<ed>[a-z0-9-]+):(?P<plat>[a-z0-9_]+)",
 ):
     def __init__(
         self,
@@ -606,7 +690,11 @@ async def _handle_approve(interaction: discord.Interaction, edition: WeeklyVideo
         extra_notes: list[str] = []
 
         if platform == "linkedin":
-            title = f"Open Neuromorphic Weekly Top Papers ({edition.edition_id})"
+            title = (
+                f"Open Neuromorphic Ecosystem Pulse ({edition.edition_id})"
+                if _is_mission_board(edition)
+                else f"Open Neuromorphic Weekly Top Papers ({edition.edition_id})"
+            )
             asset_id, _, post_url = await asyncio.wait_for(
                 publish_linkedin_video(
                     mp4_path=Path(pstate.rendered_mp4_path),
@@ -616,20 +704,30 @@ async def _handle_approve(interaction: discord.Interaction, edition: WeeklyVideo
                 timeout=API_PUBLISH_TIMEOUT_SECONDS,
             )
         elif platform == "youtube":
-            fallback_title = f"Top Neuromorphic Papers ({edition.edition_id}) | Open Neuromorphic #Shorts"
+            fallback_title = (
+                f"Active Open-Source Neuromorphic Issues ({edition.edition_id}) | ONM #Shorts"
+                if _is_mission_board(edition)
+                else f"Top Neuromorphic Papers ({edition.edition_id}) | Open Neuromorphic #Shorts"
+            )
+            yt_tags = MISSION_BOARD_SHORTS_TAGS if _is_mission_board(edition) else DEFAULT_SHORTS_TAGS
             yt_title, yt_desc = parse_youtube_caption(pstate.caption_text or "", fallback_title=fallback_title)
             asset_id, post_url = await asyncio.wait_for(
                 publish_youtube_short(
                     mp4_path=Path(pstate.rendered_mp4_path),
                     title=yt_title,
                     description=yt_desc,
+                    tags=yt_tags,
                 ),
                 timeout=API_PUBLISH_TIMEOUT_SECONDS,
             )
         elif platform == "bluesky":
             posts = parse_bluesky_thread(pstate.caption_text or "")
             if not posts:
-                posts = [f"Open Neuromorphic Weekly Top Papers ({edition.edition_id})"]
+                posts = [
+                    f"Open Neuromorphic Ecosystem Pulse ({edition.edition_id})"
+                    if _is_mission_board(edition)
+                    else f"Open Neuromorphic Weekly Top Papers ({edition.edition_id})"
+                ]
             alt_text = _build_video_alt_text(edition, export)
             asset_id, post_url, posted_count = await asyncio.wait_for(
                 publish_bluesky_video_thread(
@@ -668,7 +766,7 @@ async def _handle_approve(interaction: discord.Interaction, edition: WeeklyVideo
                     extra_notes.append(f"⚠️ Video published, but custom thumbnail failed: `{thumb_err}`")
 
             try:
-                comment_body = build_youtube_vote_comment(export)
+                comment_body = build_youtube_comment_for_export(export)
                 c_ok, c_msg = await asyncio.wait_for(
                     post_youtube_comment(asset_id, comment_body),
                     timeout=COMMENT_POST_TIMEOUT_SECONDS,
@@ -676,7 +774,7 @@ async def _handle_approve(interaction: discord.Interaction, edition: WeeklyVideo
                 extra_notes.append(f"💬 {c_msg}" if c_ok else f"⚠️ {c_msg}")
             except Exception as comm_err:
                 logger.warning(f"Auto-comment failed for YouTube Short {asset_id}: {comm_err}")
-                extra_notes.append(f"⚠️ Video published, but voting comment failed: `{comm_err}`")
+                extra_notes.append(f"⚠️ Video published, but comment failed: `{comm_err}`")
 
         status_note = f"✅ Approved & published by {interaction.user.mention}."
         if extra_notes:
@@ -772,7 +870,7 @@ async def post_review_card(
     channel: discord.TextChannel,
     edition: WeeklyVideoEdition,
     platform: str = "linkedin",
-    export: WeeklyTopPapersExport | None = None,
+    export: WeeklyTopPapersExport | WeeklyMissionBoardExport | None = None,
     status_note: str | None = None,
 ) -> discord.Message:
     pstate = edition.platforms[platform]
@@ -801,7 +899,8 @@ async def post_review_card(
         if isinstance(getattr(starter_msg, "id", None), int):
             pstate.review_starter_message_id = starter_msg.id
         try:
-            thread_name = f"Weekly Video {edition.edition_id} ({_platform_display(platform)})"[:100]
+            prefix = "Mission Board Video" if _is_mission_board(edition) else "Weekly Video"
+            thread_name = f"{prefix} {edition.edition_id} ({_platform_display(platform)})"[:100]
             thread = await starter_msg.create_thread(name=thread_name, auto_archive_duration=10080)
             if isinstance(getattr(thread, "id", None), int):
                 pstate.review_thread_id = thread.id
@@ -829,8 +928,13 @@ async def post_review_card(
     embed = build_review_embed(edition, platform, export=export, status_note=extra_note or None)
     view = build_review_view(edition.edition_id, platform, disabled=False)
     target_dest = thread or channel
+    review_heading = (
+        f"🛠️ **Weekly Mission Board {_platform_display(platform)} Review**"
+        if _is_mission_board(edition)
+        else f"📣 **Weekly ONR {_platform_display(platform)} Review**"
+    )
     sent_msg = await target_dest.send(
-        content=f"📣 **Weekly ONR {_platform_display(platform)} Review**",
+        content=review_heading,
         embed=embed,
         files=files,
         view=view,
@@ -909,10 +1013,41 @@ class SocialPublishingCog(commands.GroupCog, group_name="onm-social", group_desc
                             pass
         return processed
 
+    async def _maybe_queue_mission_board_edition(
+        self, now: datetime | None = None
+    ) -> WeeklyVideoEdition | None:
+        tz = ZoneInfo(config.MISSION_BOARD_SCHEDULE_TIMEZONE)
+        local_now = now.astimezone(tz) if now else datetime.now(tz)
+        target_wd = int(config.MISSION_BOARD_SCHEDULE_WEEKDAY) % 7
+        allowed_wds = (target_wd, (target_wd + 1) % 7, (target_wd + 2) % 7)
+        if local_now.weekday() not in allowed_wds:
+            return None
+
+        hour_str, minute_str = config.MISSION_BOARD_SCHEDULE_TIME.split(":")
+        sched_tod = dt_time(hour=int(hour_str), minute=int(minute_str))
+        if local_now.weekday() == target_wd and local_now.time() < sched_tod:
+            return None
+
+        _, _, edition_id = get_mission_board_edition_bounds(reference_dt=local_now)
+        existing = await social_editions_store.get_async(edition_id)
+        if existing is not None:
+            return None
+
+        try:
+            if local_now.weekday() != target_wd:
+                logger.info(
+                    f"Mission Board edition {edition_id} missing on weekday={local_now.weekday()}; running catch-up scan."
+                )
+            return await ensure_weekly_mission_board_edition(now=local_now)
+        except Exception as e:
+            logger.exception(f"Failed to queue weekly Mission Board edition: {e}")
+            return None
+
     @tasks.loop(minutes=15)
     async def poll_pending_editions_task(self):
         await self.bot.wait_until_ready()
         try:
+            await self._maybe_queue_mission_board_edition()
             await self.process_pending_editions()
         except Exception as e:
             logger.exception(f"Unhandled error in poll_pending_editions_task: {e}")
@@ -935,12 +1070,75 @@ class SocialPublishingCog(commands.GroupCog, group_name="onm-social", group_desc
                     plat_summary = " | ".join(plat_parts)
                 else:
                     plat_summary = "none"
+                if _is_mission_board(ed):
+                    count_str = f"Issues: {len(ed.featured_item_ids)}"
+                else:
+                    count_str = f"Papers: {len(ed.featured_arxiv_ids)}"
                 lines.append(
-                    f"- `{ed.edition_id}` | Overall: **{ed.overall_status}** | {plat_summary} | Papers: {len(ed.featured_arxiv_ids)}"
+                    f"- `{ed.edition_id}` ({_series_label(ed)}) | Overall: **{ed.overall_status}** | {plat_summary} | {count_str}"
                 )
             await interaction.response.send_message("\n".join(lines), ephemeral=True)
         except Exception as e:
             await report_error(interaction, e, "Failed to list social editions")
+
+    @app_commands.command(
+        name="mission-board",
+        description="Scan Collaboration Network & Mission Board issues and queue this week's short.",
+    )
+    @app_commands.describe(
+        force="Overwrite this week's Mission Board edition if it already exists (default: False)",
+        render_now="Immediately render videos and post review cards (default: True)",
+    )
+    @require_any_clearance(*SOCIAL_ALLOWED_ROLES, guild_only=True)
+    async def social_mission_board(
+        self,
+        interaction: discord.Interaction,
+        force: bool = False,
+        render_now: bool = True,
+    ):
+        try:
+            await interaction.response.defer(ephemeral=True)
+            edition = await ensure_weekly_mission_board_edition(force=force)
+            if edition is None:
+                return await interaction.followup.send(
+                    "ℹ️ This week's Mission Board edition is already queued. Pass `force:True` to re-scan.",
+                    ephemeral=True,
+                )
+            summary_lines = [
+                f"✅ Queued Mission Board edition **`{edition.edition_id}`** (`{edition.overall_status}`, "
+                f"{len(edition.featured_item_ids)} issue(s))."
+            ]
+            if render_now and edition.platforms:
+                chan = resolve_text_channel(interaction.guild, config.SOCIAL_MEDIA_CHANNEL)
+                for plat in list(edition.platforms.keys()):
+                    lock = _get_edition_lock(edition.edition_id, plat)
+                    async with lock:
+                        updated_ed, result, export = await render_edition_platform(
+                            edition.edition_id, platform=plat
+                        )
+                        if chan:
+                            sent_msg = await post_review_card(
+                                chan,
+                                updated_ed,
+                                platform=plat,
+                                export=export,
+                                status_note=_audio_status_note(result),
+                            )
+                            dest_id = (
+                                getattr(getattr(sent_msg, "channel", None), "id", None)
+                                or updated_ed.platforms[plat].review_thread_id
+                                or chan.id
+                            )
+                            summary_lines.append(
+                                f"🎬 `{plat}`: rendered `{result.out_mp4.name}` ({result.duration_seconds:.1f}s) → <#{dest_id}>"
+                            )
+                        else:
+                            summary_lines.append(
+                                f"🎬 `{plat}`: rendered `{result.out_mp4.name}` ({result.duration_seconds:.1f}s; review channel not found)"
+                            )
+            await interaction.followup.send("\n".join(summary_lines), ephemeral=True)
+        except Exception as e:
+            await report_error(interaction, e, "Failed to queue Mission Board video edition")
 
     @app_commands.command(name="render", description="Render (or re-render) a weekly edition and post for review.")
     @app_commands.describe(

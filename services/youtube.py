@@ -33,6 +33,15 @@ DEFAULT_SHORTS_TAGS = (
     "EventBasedVision",
     "OpenNeuromorphic",
 )
+MISSION_BOARD_SHORTS_TAGS = (
+    "Shorts",
+    "OpenSource",
+    "NeuromorphicComputing",
+    "SpikingNeuralNetworks",
+    "CollaborationNetwork",
+    "HelpWanted",
+    "OpenNeuromorphic",
+)
 
 
 class YouTubeAPIError(RuntimeError):

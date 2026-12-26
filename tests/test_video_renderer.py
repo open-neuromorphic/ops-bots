@@ -312,7 +312,7 @@ def test_render_slides_async_uses_async_playwright_and_cleans_temp_html(tmp_path
         rendered = asyncio.run(renderer.render_slides_async(export_dict, stills_dir, target="linkedin"))
 
     assert [p.name for p, _ in rendered] == ["00_intro.png", "01_paper.png", "02_paper.png", "99_cta.png"]
-    assert [dur for _, dur in rendered] == [4.5, 5.8, 5.8, 4.5]
+    assert [dur for _, dur in rendered] == [6.5, 8.0, 8.0, 6.5]
     assert list(stills_dir.glob("*.html")) == []
     assert all(url.startswith("file://") and wu == "load" for url, wu in visited_urls)
     assert len(evaluated) == 4
@@ -394,7 +394,7 @@ def test_load_stills_from_dir_and_config_social_defaults(tmp_path):
         (stills / name).write_bytes(b"png")
 
     loaded = renderer.load_stills_from_dir(stills, target="linkedin")
-    assert [(p.name, d) for p, d in loaded] == [("00_intro.png", 4.5), ("01_paper.png", 5.8), ("99_cta.png", 4.5)]
+    assert [(p.name, d) for p, d in loaded] == [("00_intro.png", 6.5), ("01_paper.png", 8.0), ("99_cta.png", 6.5)]
     with pytest.raises(FileNotFoundError):
         renderer.load_stills_from_dir(tmp_path / "empty_dir", target="linkedin")
 

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 from services.arxiv import is_permissive_open_license
@@ -48,6 +48,19 @@ PEOPLE = (
     '<svg viewBox="0 0 24 24" class="ico"><path fill="none" stroke="currentColor" stroke-width="2.1" '
     'stroke-linecap="round" d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2m7-10a4 4 0 1 0 0-8 4 4 0 0 0 0 8z'
     'm13 10v-2a4 4 0 0 0-3-3.87m-4-12a4 4 0 0 1 0 7.75"/></svg>'
+)
+ISSUE_OPEN = (
+    '<svg viewBox="0 0 24 24" class="ico"><circle cx="12" cy="12" r="9" fill="none" '
+    'stroke="currentColor" stroke-width="2.2"/><circle cx="12" cy="12" r="2.6" fill="currentColor"/></svg>'
+)
+CODE_REPO = (
+    '<svg viewBox="0 0 24 24" class="ico"><path fill="none" stroke="currentColor" stroke-width="2.2" '
+    'stroke-linecap="round" stroke-linejoin="round" d="M8.5 7L3 12l5.5 5M15.5 7L21 12l-5.5 5M13.5 5l-3 14"/></svg>'
+)
+TAG_SPARK = (
+    '<svg viewBox="0 0 24 24" class="ico"><path fill="none" stroke="currentColor" stroke-width="2.1" '
+    'stroke-linejoin="round" d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/>'
+    '<circle cx="7" cy="7" r="1.5" fill="currentColor"/></svg>'
 )
 
 
@@ -260,3 +273,31 @@ def short_abstract(text: str, limit: int = 210) -> str:
     dot = cut.rfind(". ")
     min_sentence_cut = max(120, int(limit * 0.55))
     return cut[:dot + 1] if dot > min_sentence_cut else cut.rsplit(" ", 1)[0] + "…"
+
+
+def fmt_relative_age(iso_str: str | None, reference_iso: str | None = None) -> str:
+    """Formats an ISO timestamp as a compact human-readable age label."""
+    if not iso_str:
+        return ""
+    try:
+        dt = datetime.fromisoformat(str(iso_str).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        if reference_iso:
+            ref = datetime.fromisoformat(str(reference_iso).replace("Z", "+00:00"))
+            if ref.tzinfo is None:
+                ref = ref.replace(tzinfo=timezone.utc)
+        else:
+            ref = datetime.now(timezone.utc)
+        days = int(max(0.0, (ref - dt).total_seconds()) // 86400)
+        if days == 0:
+            return "Today"
+        if days == 1:
+            return "1d ago"
+        if days < 14:
+            return f"{days}d ago"
+        if days < 60:
+            return f"{days // 7}w ago"
+        return f"{dt:%b %Y}"
+    except (ValueError, TypeError):
+        return ""

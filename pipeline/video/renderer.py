@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import os
 import shutil
@@ -112,35 +114,140 @@ def find_ffmpeg_executable(explicit_path: str | None = None) -> str:
     raise FileNotFoundError("ffmpeg executable not found on PATH or at /usr/bin/ffmpeg.")
 
 
-def find_audio_track(explicit_path: str | Path | None = None) -> Path | None:
-    """Resolves an explicit audio path, configured SOCIAL_VIDEO_AUDIO_PATH, or first track in assets/audio/."""
+def load_audio_tracks() -> list[dict[str, Any]]:
+    """Loads optional multi-track audio metadata from pipeline/video/assets/audio/tracks.json."""
+    manifest_path = asset_path("audio", "tracks.json")
+    if not manifest_path.is_file():
+        return []
+    try:
+        payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as e:
+        logger.warning(f"Failed to parse audio manifest '{manifest_path}': {e}")
+        return []
+    raw_tracks = payload.get("tracks") if isinstance(payload, dict) else payload
+    if not isinstance(raw_tracks, list):
+        return []
+    return [t for t in raw_tracks if isinstance(t, dict) and t.get("filename")]
+
+
+def _match_track_entry(track_name_or_path: str | Path | None) -> dict[str, Any] | None:
+    if track_name_or_path is None:
+        return None
+    raw = str(track_name_or_path).strip()
+    if not raw:
+        return None
+    name = Path(raw).name.lower()
+    raw_low = raw.lower()
+    for entry in load_audio_tracks():
+        entry_id = str(entry.get("id") or "").strip().lower()
+        entry_file = str(entry.get("filename") or "").strip().lower()
+        if raw_low == entry_id or name == entry_file:
+            return entry
+    return None
+
+
+def resolve_music_credit(track_name_or_path: str | Path | None, series: str | None = None) -> str:
+    """Returns the attribution credit for the selected track, falling back to config default."""
+    entry = _match_track_entry(track_name_or_path)
+    if entry and entry.get("credit"):
+        return str(entry["credit"]).strip()
+    if track_name_or_path is not None and series:
+        eff_series = series.strip().lower()
+        for t in load_audio_tracks():
+            tags = [str(s).strip().lower() for s in (t.get("series") or [])]
+            if eff_series in tags and t.get("credit"):
+                fp = asset_path("audio", str(t["filename"]))
+                if fp.name.lower() == Path(str(track_name_or_path)).name.lower():
+                    return str(t["credit"]).strip()
+    return str(config.SOCIAL_VIDEO_MUSIC_CREDIT).strip()
+
+
+def resolve_track_volume(track_path: Path | None, fallback: float | None = None) -> float:
+    """Returns the track's configured volume from tracks.json, or fallback/config default."""
+    if fallback is not None:
+        return float(fallback)
+    entry = _match_track_entry(track_path)
+    if entry is not None and entry.get("volume") is not None:
+        try:
+            return float(entry["volume"])
+        except (TypeError, ValueError):
+            pass
+    return float(config.SOCIAL_VIDEO_AUDIO_VOLUME)
+
+
+def find_audio_track(
+    explicit_path: str | Path | None = None,
+    series: str | None = None,
+    seed: str | None = None,
+) -> Path | None:
+    """Resolves an explicit track/ID, per-series config override, tracks.json match, or first audio file."""
     if explicit_path is not None and str(explicit_path).strip():
         raw = os.path.expanduser(str(explicit_path).strip())
+        # Allow selecting by track id from tracks.json
+        for entry in load_audio_tracks():
+            if str(entry.get("id") or "").strip() == raw:
+                id_cand = asset_path("audio", str(entry["filename"]))
+                if id_cand.is_file():
+                    return id_cand.resolve()
         cand = Path(raw)
         if not cand.is_absolute():
             if cand.is_file():
                 return cand.resolve()
-            proj_cand = config.PROJECT_ROOT / cand
-            if proj_cand.is_file():
-                return proj_cand.resolve()
+            for base in (config.PROJECT_ROOT, asset_path("audio")):
+                base_cand = base / cand
+                if base_cand.is_file():
+                    return base_cand.resolve()
         if not cand.is_file():
             raise FileNotFoundError(f"Audio track not found: {cand}")
         return cand.resolve()
 
-    conf_path = getattr(config, "SOCIAL_VIDEO_AUDIO_PATH", None)
-    if conf_path and str(conf_path).strip():
-        raw_conf = os.path.expanduser(str(conf_path).strip())
-        cand = Path(raw_conf)
-        if not cand.is_absolute():
-            for base in (config.PROJECT_ROOT, asset_path("audio")):
-                if (base / cand).is_file():
-                    return (base / cand).resolve()
-        elif cand.is_file():
-            return cand.resolve()
-        logger.warning(f"Configured SOCIAL_VIDEO_AUDIO_PATH '{conf_path}' not found; falling back to assets/audio/.")
+    eff_series = (series or "").strip().lower()
+    if eff_series == "mission_board":
+        mb_conf = getattr(config, "MISSION_BOARD_VIDEO_AUDIO_PATH", None)
+        if mb_conf and str(mb_conf).strip():
+            raw_mb = os.path.expanduser(str(mb_conf).strip())
+            cand = Path(raw_mb)
+            if not cand.is_absolute():
+                for base in (config.PROJECT_ROOT, asset_path("audio")):
+                    if (base / cand).is_file():
+                        return (base / cand).resolve()
+            elif cand.is_file():
+                return cand.resolve()
+            logger.warning(
+                f"Configured MISSION_BOARD_VIDEO_AUDIO_PATH '{mb_conf}' not found; falling back to tracks.json."
+            )
+
+    if not eff_series or eff_series == "research":
+        conf_path = getattr(config, "SOCIAL_VIDEO_AUDIO_PATH", None)
+        if conf_path and str(conf_path).strip():
+            raw_conf = os.path.expanduser(str(conf_path).strip())
+            cand = Path(raw_conf)
+            if not cand.is_absolute():
+                for base in (config.PROJECT_ROOT, asset_path("audio")):
+                    if (base / cand).is_file():
+                        return (base / cand).resolve()
+            elif cand.is_file():
+                return cand.resolve()
+            logger.warning(
+                f"Configured SOCIAL_VIDEO_AUDIO_PATH '{conf_path}' not found; falling back to assets/audio/."
+            )
 
     audio_dir = asset_path("audio")
+    target_series = eff_series or "research"
     if audio_dir.is_dir():
+        matched: list[Path] = []
+        for entry in load_audio_tracks():
+            tags = [str(s).strip().lower() for s in (entry.get("series") or [])]
+            if target_series in tags or "all" in tags:
+                fp = audio_dir / str(entry["filename"])
+                if fp.is_file():
+                    matched.append(fp.resolve())
+        if len(matched) == 1:
+            return matched[0]
+        if len(matched) > 1:
+            digest = hashlib.sha256((seed or target_series or "default").encode("utf-8")).hexdigest()
+            return matched[int(digest, 16) % len(matched)]
+
         for name in PREFERRED_AUDIO_NAMES:
             preferred = audio_dir / name
             if preferred.is_file():
@@ -162,8 +269,10 @@ def compute_total_duration(durations: list[float], xfade_s: float = DEFAULT_XFAD
     return max(0.0, sum(float(d) for d in durations) - (len(durations) - 1) * float(xfade_s))
 
 
-def load_stills_from_dir(stills_dir: Path, target: str = "linkedin") -> list[tuple[Path, float]]:
-    fmt = get_format(target)
+def load_stills_from_dir(
+    stills_dir: Path, target: str = "linkedin", series: str = "research"
+) -> list[tuple[Path, float]]:
+    fmt = get_format(target, series=series)
     pngs = sorted(Path(stills_dir).glob("*.png"))
     if not pngs:
         raise FileNotFoundError(f"No PNG slides found in '{stills_dir}'.")
@@ -270,6 +379,7 @@ async def render_slides_async(
     include_cta: bool = True,
     chromium_path: str | None = None,
     device_scale_factor: int = 1,
+    series: str | None = None,
 ) -> list[tuple[Path, float]]:
     """Renders HTML slide templates to PNG stills via async Playwright."""
     if async_playwright is None:
@@ -278,7 +388,8 @@ async def render_slides_async(
         )
 
     async with _acquire_render_lock():
-        fmt = get_format(target)
+        eff_series = series or str(data.get("series") or "research")
+        fmt = get_format(target, series=eff_series)
         missing = await asyncio.to_thread(missing_assets)
         if missing:
             logger.warning(f"Missing video brand assets ({len(missing)}): {', '.join(missing[:3])}")
@@ -341,22 +452,27 @@ async def stitch_slides_async(
     audio_volume: float | None = None,
     crf: int = DEFAULT_CRF,
     ffmpeg_bin: str | None = None,
+    series: str | None = None,
+    audio_seed: str | None = None,
 ) -> Path:
     """Stitches PNG slide stills into an H.264 MP4 with xfade transitions and optional background music."""
     async with _acquire_render_lock():
         eff_fps = config.SOCIAL_VIDEO_FPS if fps is None else fps
         eff_transition = config.SOCIAL_VIDEO_TRANSITION if transition is None else transition
         eff_xfade = config.SOCIAL_VIDEO_XFADE_SECONDS if xfade_s is None else xfade_s
-        eff_vol = config.SOCIAL_VIDEO_AUDIO_VOLUME if audio_volume is None else audio_volume
         exe = find_ffmpeg_executable(ffmpeg_bin)
 
         resolved_audio: Path | None = None
         if silent_audio or audio_path is not None:
-            resolved_audio = await asyncio.to_thread(find_audio_track, audio_path)
+            resolved_audio = await asyncio.to_thread(
+                find_audio_track, audio_path, series=series, seed=audio_seed
+            )
             if resolved_audio is None and silent_audio:
                 logger.warning(
                     "No background music file found in pipeline/video/assets/audio/; stitching with silent AAC track."
                 )
+
+        eff_vol = await asyncio.to_thread(resolve_track_volume, resolved_audio, audio_volume)
 
         out_path = Path(out_mp4)
         await asyncio.to_thread(out_path.parent.mkdir, parents=True, exist_ok=True)
@@ -404,16 +520,21 @@ async def render_video_edition_async(
     include_cta: bool = True,
     chromium_path: str | None = None,
     ffmpeg_bin: str | None = None,
+    series: str | None = None,
+    audio_seed: str | None = None,
 ) -> VideoRenderResult:
     """Renders PNG slides and stitches the final MP4 under a single concurrency lock."""
     async with _acquire_render_lock():
         eff_fps = config.SOCIAL_VIDEO_FPS if fps is None else fps
         eff_transition = config.SOCIAL_VIDEO_TRANSITION if transition is None else transition
         eff_xfade = config.SOCIAL_VIDEO_XFADE_SECONDS if xfade_s is None else xfade_s
+        eff_series = series or str(data.get("series") or "research")
 
         resolved_audio: Path | None = None
         if silent_audio or audio_path is not None:
-            resolved_audio = await asyncio.to_thread(find_audio_track, audio_path)
+            resolved_audio = await asyncio.to_thread(
+                find_audio_track, audio_path, series=eff_series, seed=audio_seed
+            )
 
         out_path = Path(out_mp4)
         await asyncio.to_thread(out_path.parent.mkdir, parents=True, exist_ok=True)
@@ -432,6 +553,7 @@ async def render_video_edition_async(
             slides = await render_slides_async(
                 data=data, stills_dir=work_stills, target=target, discord_url=discord_url,
                 force_rerank=force_rerank, include_cta=include_cta, chromium_path=chromium_path,
+                series=series,
             )
             await stitch_slides_async(
                 slides=slides,
@@ -444,6 +566,8 @@ async def render_video_edition_async(
                 audio_volume=audio_volume,
                 crf=crf,
                 ffmpeg_bin=ffmpeg_bin,
+                series=eff_series,
+                audio_seed=audio_seed,
             )
             total_dur = compute_total_duration([dur for _, dur in slides], xfade_s=eff_xfade)
             file_size = await asyncio.to_thread(lambda: out_path.stat().st_size if out_path.exists() else 0)

@@ -1,4 +1,4 @@
-"""LinkedIn 4:5 (1080x1350) dark-mode Neuromorphic Landscape slide templates (~35s)."""
+"""LinkedIn 4:5 (1080x1350) dark-mode Neuromorphic Landscape slide templates (~50s)."""
 from __future__ import annotations
 
 import html
@@ -29,8 +29,8 @@ SAFE_X = 36
 SAFE_HEIGHT = HEIGHT - SAFE_TOP - SAFE_BOTTOM
 
 # Total stitched duration with XFADE_S = 0.50 across 7 slides:
-# 4.5 + 5*5.8 + 4.5 - 6*0.50 = 35.0s
-DUR = {"intro": 4.5, "entry": 5.8, "cta": 4.5}
+# 6.5 + 5*8.0 + 6.5 - 6*0.50 = 50.0s
+DUR = {"intro": 6.5, "entry": 8.0, "cta": 6.5}
 
 BG_BASE = "#0e1621"
 INK = "#f4f7fb"

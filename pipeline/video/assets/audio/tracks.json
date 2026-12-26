@@ -1,0 +1,24 @@
+{
+  "tracks": [
+    {
+      "id": "synth-pop-345070",
+      "filename": "osynthw-inspiring-optimistic-80s-synth-pop-345070.mp3",
+      "title": "Inspiring Optimistic 80s Synth Pop",
+      "artist": "Osynthw",
+      "url": "https://pixabay.com/music/synthwave-inspiring-optimistic-80s-synth-pop-345070/",
+      "credit": "🎵 Music: \"Inspiring Optimistic 80s Synth Pop\" by Osynthw — https://pixabay.com/music/synthwave-inspiring-optimistic-80s-synth-pop-345070/",
+      "series": ["research"],
+      "volume": 0.55
+    },
+    {
+      "id": "rock-music-501706",
+      "filename": "nastelbom-rock-music-rock-music-501706.mp3",
+      "title": "Rock Music",
+      "artist": "NastelBom",
+      "url": "https://pixabay.com/music/rock-rock-music-rock-music-501706/",
+      "credit": "🎵 Music: \"Rock Music\" by NastelBom — https://pixabay.com/music/rock-rock-music-rock-music-501706/",
+      "series": ["mission_board"],
+      "volume": 0.48
+    }
+  ]
+}

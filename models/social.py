@@ -2,6 +2,16 @@ from pathlib import Path
 from typing import Dict, List, Literal, Optional
 from pydantic import BaseModel, Field
 
+VideoSeries = Literal["research", "mission_board"]
+
+MissionBoardPriorityTier = Literal[
+    "good_first_and_help_wanted",
+    "good_first_issue",
+    "help_wanted",
+    "new_issue",
+    "community_open",
+]
+
 PlatformStatus = Literal[
     "pending_render",
     "rendered",
@@ -36,12 +46,64 @@ class PlatformPublishState(BaseModel):
     published_at: Optional[str] = None
 
 
+class MissionBoardWindow(BaseModel):
+    days: int = 7
+    start_utc: str
+    end_utc: str
+
+
+class MissionBoardIssueItem(BaseModel):
+    rank: int = 0
+    item_id: str
+    project_name: str
+    project_slug: Optional[str] = None
+    project_description: str = ""
+    project_url: Optional[str] = None
+    repo: str
+    repo_language: Optional[str] = None
+    is_collab_network: bool = False
+    is_mission_board: bool = True
+    number: int
+    title: str
+    summary: str = ""
+    url: str
+    labels: List[str] = Field(default_factory=list)
+    display_tags: List[str] = Field(default_factory=list)
+    has_good_first_issue: bool = False
+    has_help_wanted: bool = False
+    is_new: bool = False
+    created_at: str
+    updated_at: str
+    comments_count: int = 0
+    assignee_count: int = 0
+    priority_tier: MissionBoardPriorityTier = "community_open"
+    priority_badge: str = "Open Issue"
+    score: float = 0.0
+    selection_reason: str = ""
+
+
+class WeeklyMissionBoardExport(BaseModel):
+    series: Literal["mission_board"] = "mission_board"
+    note: str = ""
+    generated_at: str
+    window: MissionBoardWindow
+    mission_board_url: str = (
+        "https://open-neuromorphic.org/getting-involved/solving-neuromorphic-computings-key-challenges/"
+    )
+    total_projects_scanned: int = 0
+    total_candidates_evaluated: int = 0
+    limit: int = 5
+    items: List[MissionBoardIssueItem] = Field(default_factory=list)
+
+
 class WeeklyVideoEdition(BaseModel):
     edition_id: str
     created_at: str
+    series: VideoSeries = "research"
     overall_status: EditionStatus = "data_ready"
     top5_export_path: str
     featured_arxiv_ids: List[str] = Field(default_factory=list)
+    featured_item_ids: List[str] = Field(default_factory=list)
     platforms: Dict[str, PlatformPublishState] = Field(default_factory=dict)
 
 

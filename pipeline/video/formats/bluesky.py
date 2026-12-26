@@ -1,4 +1,4 @@
-"""Bluesky 4:5 (1080x1350) dark-mode Neuromorphic Landscape slide templates (~43s)."""
+"""Bluesky 4:5 (1080x1350) dark-mode Neuromorphic Landscape slide templates (~50s)."""
 from __future__ import annotations
 
 from pipeline.video.formats import linkedin
@@ -9,8 +9,8 @@ WIDTH = linkedin.WIDTH
 HEIGHT = linkedin.HEIGHT
 
 # Total stitched duration with XFADE_S = 0.50 across 7 slides:
-# 5.5 + 5*7.0 + 5.5 - 6*0.50 = 43.0s
-DUR = {"intro": 5.5, "entry": 7.0, "cta": 5.5}
+# 6.5 + 5*8.0 + 6.5 - 6*0.50 = 50.0s
+DUR = {"intro": 6.5, "entry": 8.0, "cta": 6.5}
 
 
 def slide_duration_for(stem: str) -> float:
