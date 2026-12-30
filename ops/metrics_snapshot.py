@@ -57,7 +57,7 @@ def _collect_local_plane_summary() -> dict[str, Any]:
     sg_counts = (website.get("site_graph") or {}).get("counts") or {}
     partners = pipeline.get("partners") or []
     active_partners = [p for p in partners if p.get("website_status") == "active"]
-    preview_partners = [p for p in partners if p.get("website_status") == "preview"]
+    preview_partners = [p for p in partners if p.get("website_status") in ("preview", "stashed")]
 
     return {
         "cross_plane_generated_at": cp.get("generated_at"),

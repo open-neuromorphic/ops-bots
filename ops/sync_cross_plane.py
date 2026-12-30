@@ -196,7 +196,10 @@ def summarize_website_directories(website_dir: Path) -> dict[str, Any]:
         cat = s.split("/", 1)[0] if "/" in s else "uncategorized"
         sw_by_category[cat] = sw_by_category.get(cat, 0) + 1
 
-    eco_dir = website_dir / "content" / "ecosystem" / "directory"
+    eco_dir_new = website_dir / "content" / "neuromorphic-computing" / "organizations"
+    eco_dir_legacy = website_dir / "content" / "ecosystem" / "directory"
+    eco_dir = eco_dir_new if eco_dir_new.is_dir() else eco_dir_legacy
+    eco_route = "/neuromorphic-computing/organizations/" if eco_dir_new.is_dir() else "/ecosystem/directory/"
     partners_active: list[dict[str, str]] = []
     partners_preview: list[dict[str, str]] = []
     listed_orgs: list[str] = []
@@ -235,7 +238,7 @@ def summarize_website_directories(website_dir: Path) -> dict[str, Any]:
         },
         "canonical_routes": {
             "open_definition": "/about/governance/open-definition/",
-            "ecosystem_directory": "/ecosystem/directory/",
+            "ecosystem_directory": eco_route,
             "collaboration_network": "/supporters/collaboration-network/",
             "supporters": "/supporters/",
             "knowledge_graph": "/graph.json",

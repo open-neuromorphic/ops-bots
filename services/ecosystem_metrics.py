@@ -886,7 +886,7 @@ def collect_website_inventory_and_cadence(
     partners = pipeline.get("partners") or []
     partner_stages: Counter[str] = Counter(str(p.get("stage") or "unknown") for p in partners if isinstance(p, dict))
     active_partners = [p for p in partners if isinstance(p, dict) and p.get("website_status") == "active"]
-    preview_partners = [p for p in partners if isinstance(p, dict) and p.get("website_status") == "preview"]
+    preview_partners = [p for p in partners if isinstance(p, dict) and p.get("website_status") in ("preview", "stashed")]
 
     return {
         "site_graph_counts": (sg.get("meta") or {}).get("counts") or {},

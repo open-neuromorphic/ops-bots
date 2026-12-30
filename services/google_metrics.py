@@ -249,6 +249,8 @@ def classify_page_section(page_path: str) -> str:
         return "workshops_and_talks"
     if p.startswith("/neuromorphic-computing/software"):
         return "software_guides"
+    if p.startswith("/neuromorphic-computing/organizations"):
+        return "ecosystem_and_governance"
     if p.startswith("/neuromorphic-computing/research"):
         return "research_onr"
     if p.startswith("/neuromorphic-computing/hacking-hours") or p.startswith("/neuromorphic-computing/student-talks") or p.startswith("/workshops"):
