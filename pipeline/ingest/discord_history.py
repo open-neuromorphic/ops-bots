@@ -84,11 +84,15 @@ async def fetch_monthly_channel_history(channel_key: str, month_str: str, force_
                 collected.append((message.created_at, f"[{ts}] {author_resolved} (in thread #{thread.name}): {safe_content}"))
 
         logger.info(f"Fetching archived threads for #{channel.name}...")
-        async for thread in channel.archived_threads(limit=None, before=end_date):
+        # `before` filters on the archive date, not on messages: a thread used this month but archived
+        # after month end must still be read, so walk from the newest archive and skip later threads.
+        async for thread in channel.archived_threads(limit=None):
             if len(collected) >= MAX_HISTORY_MESSAGES:
                 break
             if thread.archive_timestamp and thread.archive_timestamp < start_date:
                 break
+            if thread.created_at and thread.created_at > end_date:
+                continue
             async for message in thread.history(after=start_date, before=end_date, limit=None, oldest_first=True):
                 if len(collected) >= MAX_HISTORY_MESSAGES:
                     break
@@ -121,19 +125,23 @@ async def fetch_monthly_channel_history(channel_key: str, month_str: str, force_
         intents = discord.Intents.default()
         intents.message_content = True
         temp_client = discord.Client(intents=intents)
+        fetch_error: Exception | None = None
 
         @temp_client.event
         async def on_ready():
             try:
-                nonlocal collected_items, resolved_channel_name
+                nonlocal collected_items, resolved_channel_name, fetch_error
                 collected_items, resolved_channel_name = await _do_fetch(temp_client)
             except Exception as e:
-                logger.error(f"Error during temporary client fetch: {e}")
+                fetch_error = e
             finally:
                 await temp_client.close()
 
         async with temp_client:
             await temp_client.start(token)
+        if fetch_error:
+            # Stop here: writing the file would cache "No messages found" for a month that was never read.
+            raise fetch_error
 
     collected_items.sort(key=lambda item: item[0])
     collected_messages = [line for _, line in collected_items]
