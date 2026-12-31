@@ -51,7 +51,11 @@ class IdentityValidationCog(commands.Cog):
         for key, data in glossary.items():
             if isinstance(data, EntityEntry) and handle_lower in [h.lower() for h in data.discord_handles]:
                 return key, data
-        new_key = handle_lower.replace(" ", "_").replace(".", "_")
+        base_key = handle_lower.replace(" ", "_").replace(".", "_")
+        # "john.doe" and "john_doe" are different members: never replace an entry that is already there.
+        new_key, suffix = base_key, 2
+        while new_key in glossary:
+            new_key, suffix = f"{base_key}_{suffix}", suffix + 1
         new_entry = EntityEntry(discord_handles=[discord_handle])
         glossary[new_key] = new_entry
         return new_key, new_entry
