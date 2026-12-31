@@ -30,7 +30,7 @@ if str(PROJECT_ROOT) not in sys.path:
 import config
 from context_engine.builder import build_bundle, render_markdown_bundle
 from context_engine.library_index import ContextLibrary
-from models.library import TIER_RANKS
+from models.library import TIER_RANKS, max_tier_rank
 from models.meta import atomic_write_text
 from models.requests import ContextBuildRequest
 from services.http import close_session
@@ -223,7 +223,7 @@ def compute_share_receipt(
     except ET.ParseError:
         xml_ok = False
 
-    max_rank = TIER_RANKS.get(max_tier, TIER_RANKS["ec"])
+    max_rank = max_tier_rank(max_tier)
     excluded_higher_tier = sum(
         1 for e in lib.entries.values()
         if not e.excluded and TIER_RANKS.get(e.audience_tier, TIER_RANKS["ec"]) > max_rank

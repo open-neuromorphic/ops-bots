@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 import logging
 import config
-from models.library import TIER_RANKS
+from models.library import TIER_RANKS, max_tier_rank
 from pipeline.ingest.github_repo import fetch_markdown
 from pipeline.ingest.github_activity import fetch_activity
 from context_engine.formatter import escape_xml, cdata_wrap, normalize_crlf
@@ -16,7 +16,7 @@ async def fetch_github_content(
     max_tier: str = "ec",
 ) -> tuple[str, int]:
     keys = keys_str.split(",") if keys_str and keys_str != "all" else None
-    max_rank = TIER_RANKS.get(max_tier, TIER_RANKS["ec"])
+    max_rank = max_tier_rank(max_tier)
     targets = [
         r for r in config.GITHUB_REPOS
         if TIER_RANKS.get(getattr(r, "audience_tier", "ec"), TIER_RANKS["ec"]) <= max_rank

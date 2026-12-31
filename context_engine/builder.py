@@ -7,7 +7,7 @@ from pathlib import Path
 from datetime import datetime, timezone
 from typing import Callable, Awaitable
 import config
-from models.library import TIER_RANKS, max_tier_rank
+from models.library import TIER_RANKS, max_tier_rank, normalize_audience_tier
 from models.meta import atomic_write_text
 from context_engine.library_index import ContextLibrary
 from context_engine.sources.github_source import fetch_github_content
@@ -172,9 +172,10 @@ def _build_agenda_briefing_xml(lib: ContextLibrary, max_tier: str) -> str:
     ]
     meetings.sort(key=lambda e: (e.date, e.id), reverse=True)
 
-    if max_tier == "ec":
+    tier = normalize_audience_tier(max_tier)
+    if tier == "ec":
         anchor_candidates = [e for e in meetings if e.source_type == "ec_transcript"]
-    elif max_tier == "onr_dev":
+    elif tier == "onr_dev":
         anchor_candidates = [e for e in meetings if e.category_tag == "onr-meeting"]
     else:
         anchor_candidates = meetings
